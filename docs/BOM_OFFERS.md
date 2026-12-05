@@ -1,6 +1,6 @@
 # BOM procurement hints (`part_offer_query`)
 
-The catalog server does **not** return live stock, pricing, or distributor SKUs. It returns **search hints** the Tokito desktop uses to drive LLM web-search offer enrichment in `bom_pricing`.
+The catalog server does **not** return live stock, pricing, or distributor SKUs. It returns **search hints** that a client, such as the Tokito desktop, turns into a distributor offer search.
 
 ## Tool surface
 
@@ -45,16 +45,6 @@ At least one symbol identifier is required:
 ```
 
 `exact_mpn` is always `null` today — the catalog stores KiCad symbols, not procurement records.
-
-## Tokito desktop flow
-
-1. User triggers **Refresh BOM offers** in the studio.
-2. `bom_pricing::refresh_design_bom_offers` resolves each BOM line's catalog symbol.
-3. `tokito-catalog` calls MCP `part_offer_query` (via `CatalogGrounding::part_offer_query`).
-4. The returned `procurement_query` + `distributor_domains` seed the internal LLM web-search gateway.
-5. Parsed offers are upserted into the local Postgres BOM tables.
-
-If the hosted MCP server is older and lacks the tool, the client surfaces `CatalogError::Unsupported("part_offer_query")` and BOM refresh skips that line with a warning.
 
 ## Smoke verification
 
