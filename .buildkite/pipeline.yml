@@ -2,7 +2,7 @@
 #
 # Every command is a path to a script in this repository, never an inline
 # command: the agents run with no-command-eval=true, which refuses anything
-# else. See tokito-brain topics/ci/buildkite-agents-and-clusters.md.
+# else. See tokito-brain topics/ops/ci/buildkite-agents-and-clusters.md.
 #
 # ci.yml ran six jobs, each booting its own GitHub-hosted runner to repeat the
 # same checkout and toolchain install. Here they are steps on one agent sharing
