@@ -40,6 +40,10 @@ pub struct SearchResponse {
     pub query: String,
     pub total: usize,
     pub items: Vec<SymbolRef>,
+    /// `["generated_unavailable"]` when tokito-api's generated catalog could
+    /// not be searched; omitted when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub degraded: Vec<&'static str>,
 }
 
 pub async fn search(
@@ -54,17 +58,13 @@ pub async fn search(
         check_len("lib", lib, MAX_LIB_NAME_LEN)?;
     }
     let limit = p.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    let query = p.q.clone();
-
-    let state = s.clone();
-    let items: Vec<SymbolRef> =
-        tokio::task::spawn_blocking(move || state.search_catalogs(&p.q, limit, p.lib.as_deref()))
-            .await??;
+    let result = s.search(p.q.clone(), limit, p.lib).await?;
 
     Ok(Json(SearchResponse {
-        query,
-        total: items.len(),
-        items,
+        query: p.q,
+        total: result.items.len(),
+        items: result.items,
+        degraded: result.degraded,
     }))
 }
 
