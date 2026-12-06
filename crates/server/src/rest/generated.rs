@@ -3,18 +3,21 @@
 //! `GET /v1/generated/resolve` — resolve_by_mpn.
 //! `GET /v1/generated/:lib/:name/provenance` — get_symbol_provenance.
 //!
-//! Both endpoints are read-only. The generated store is populated by the
-//! offline packer (`tokito-mcp-pack --generated`); the MCP/REST faces never
-//! accept writes into it.
+//! Both endpoints are read-only and answer from tokito-api's generated
+//! catalog (see `generated_api`). If it cannot be reached they answer 503
+//! `generated_unavailable`, never `not_found`.
 
 use axum::{
     extract::{Path, Query, State},
     Json,
 };
 use serde::{Deserialize, Serialize};
-use tokito_symbols::{generated, model::ResolvedSymbol, part_id::PartId};
+use tokito_symbols::{model::ResolvedSymbol, part_id::PartId};
 
-use crate::{error::AppError, state::AppState};
+use crate::{
+    error::AppError,
+    state::{AppState, ProvenanceKey},
+};
 
 /// Untagged so `Found` serializes as a bare ResolvedSymbol (matching the
 /// existing `GET /v1/symbols/:lib/:name` shape) while `NotFound` carries a
@@ -61,12 +64,7 @@ pub async fn resolve_by_mpn(
     let part = PartId::new(&q.manufacturer, &q.mpn, &q.package)
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
 
-    let conn = s.generated_connection();
-    let resolved = tokio::task::spawn_blocking(move || {
-        let c = conn.lock().unwrap_or_else(|p| p.into_inner());
-        generated::resolve_by_mpn(&c, &part)
-    })
-    .await??;
+    let resolved = s.resolve_by_mpn(&part).await?;
 
     Ok(Json(match resolved {
         Some(sym) => ResolveResponse::Found(Box::new((*sym).clone())),
@@ -84,12 +82,7 @@ pub async fn get_symbol_provenance(
     check_len("lib", &lib, MAX_LIB_NAME_LEN)?;
     check_len("name", &name, MAX_SYMBOL_NAME_LEN)?;
 
-    let conn = s.generated_connection();
-    let prov = tokio::task::spawn_blocking(move || {
-        let c = conn.lock().unwrap_or_else(|p| p.into_inner());
-        generated::provenance_for_symbol(&c, &lib, &name)
-    })
-    .await??;
+    let prov = s.provenance(&ProvenanceKey::Symbol { lib, name }).await?;
 
     Ok(Json(match prov {
         Some(v) => ProvenanceResponse::Found(v),

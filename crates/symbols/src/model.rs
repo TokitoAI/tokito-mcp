@@ -233,10 +233,13 @@ pub struct SymbolRef {
     pub description: String,
     pub keywords: String,
     pub pin_count: u16,
-    /// BM25 score from FTS5, lower = better.
+    /// Rank score, lower = better. The catalog search returns raw BM25; the
+    /// served `search_symbols` / `/v1/search` replace it with the negated
+    /// reciprocal-rank-fusion value, comparable only within one response.
     pub score: f32,
     /// Which catalog this row came from — `official` for the CERN-derived
-    /// upstream tree, `generated` for a published DS-ViRe generated symbol.
+    /// upstream tree, `generated` for a published DS-ViRe generated symbol
+    /// served by tokito-api.
     ///
     /// Defaulted for backwards compatibility with clients still deserializing
     /// v1 responses; on the wire the field is always emitted.
@@ -244,56 +247,11 @@ pub struct SymbolRef {
     pub source: Source,
 }
 
-/// Provenance of a search-result row. Also emitted on the `ResolvedSymbol`
-/// wire shape via a companion field when the resolver knows.
+/// Provenance of a search-result row.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     #[default]
     Official,
     Generated,
-}
-
-/// Publication lifecycle for a generated symbol revision. Wire values are the
-/// snake_case names (`draft`, `validating`, `verified`, `published`,
-/// `superseded`, `quarantined`), matching docs/CONTRACTS.md §4.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PublicationStatus {
-    Draft,
-    Validating,
-    Verified,
-    Published,
-    Superseded,
-    Quarantined,
-}
-
-impl PublicationStatus {
-    /// Wire form used in the `generated_symbol.status` column and in JSON.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Draft => "draft",
-            Self::Validating => "validating",
-            Self::Verified => "verified",
-            Self::Published => "published",
-            Self::Superseded => "superseded",
-            Self::Quarantined => "quarantined",
-        }
-    }
-
-    /// Parse the wire form used in the `generated_symbol.status` column.
-    /// Named `from_str` (associated function, not the trait) to keep the call
-    /// site obvious at read sites like `PublicationStatus::from_str(&row)`.
-    #[allow(clippy::should_implement_trait)]
-    pub fn from_str(raw: &str) -> Option<Self> {
-        Some(match raw {
-            "draft" => Self::Draft,
-            "validating" => Self::Validating,
-            "verified" => Self::Verified,
-            "published" => Self::Published,
-            "superseded" => Self::Superseded,
-            "quarantined" => Self::Quarantined,
-            _ => return None,
-        })
-    }
 }

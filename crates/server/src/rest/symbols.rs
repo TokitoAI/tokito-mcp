@@ -26,12 +26,6 @@ pub async fn get_symbol(
             "`name` exceeds {MAX_SYMBOL_NAME_LEN} bytes"
         )));
     }
-    let conn = s.connection_for_lib(&lib);
-    let resolver = s.resolver.clone();
-    let resolved = tokio::task::spawn_blocking(move || {
-        let c = conn.lock().unwrap_or_else(|p| p.into_inner());
-        resolver.resolve(&c, &lib, &name)
-    })
-    .await??;
+    let resolved = s.get_symbol(lib, name).await?;
     Ok(Json((*resolved).clone()))
 }

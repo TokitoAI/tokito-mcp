@@ -1,4 +1,4 @@
-//! Part identity for the generated-symbol store.
+//! Part identity for generated-symbol lookups (`resolve_by_mpn`).
 //!
 //! `PartId` normalizes the manufacturer key so the same physical part resolves
 //! identically across submissions ("STMicroelectronics", " STMicroelectronics ",
@@ -69,12 +69,6 @@ impl PartId {
             mpn,
             package,
         })
-    }
-
-    /// Composite key used as the `part_registry.part_id` primary key.
-    /// Chosen so it's URL-safe when a client wants to pass it back verbatim.
-    pub fn key(&self) -> String {
-        format!("{}|{}|{}", self.manufacturer_norm, self.mpn, self.package)
     }
 }
 
@@ -158,21 +152,15 @@ mod tests {
     }
 
     #[test]
-    fn key_is_stable() {
-        let p = PartId::new("STMicroelectronics", "STM32H743VIT6", "LQFP100").unwrap();
-        assert_eq!(p.key(), "stmicroelectronics|STM32H743VIT6|LQFP100");
-    }
-
-    #[test]
-    fn same_input_variations_produce_same_key() {
+    fn same_input_variations_produce_same_identity() {
         let a = PartId::new("STMicroelectronics", "STM32", "LQFP").unwrap();
         let b = PartId::new(" stmicroelectronics ", "STM32", "LQFP").unwrap();
         let c = PartId::new("ST  Microelectronics", "STM32", "LQFP").unwrap();
-        assert_eq!(a.key(), b.key());
+        assert_eq!(a, b);
         // c is a genuinely different string (contains "st microelectronics"),
         // so this documents that whitespace *inside* the name is preserved
         // as a single space and is significant. Vendors picking "STM" vs
         // "ST Microelectronics" as their canonical spelling stay distinct.
-        assert_ne!(a.key(), c.key());
+        assert_ne!(a, c);
     }
 }

@@ -31,6 +31,8 @@ rusqlite.workspace = true
 sha2.workspace = true
 hex.workspace = true
 reqwest.workspace = true
+moka.workspace = true
+time = { version = "0.3", features = ["formatting"] }
 
 axum.workspace = true
 tokio.workspace = true

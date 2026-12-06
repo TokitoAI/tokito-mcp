@@ -8,12 +8,11 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
 mod emit;
 mod footprint_source;
-mod generated_source;
 mod ingest;
 mod kicad;
 mod report;
@@ -22,23 +21,15 @@ mod sexpr;
 #[derive(Debug, Parser)]
 #[command(name = "tokito-mcp-pack", version)]
 struct Args {
-    #[command(subcommand)]
-    command: Option<Command>,
-
-    // ---- Flat build args (legacy invocation without a subcommand) ----
-    //
-    // Older CI and dev workflows invoke `tokito-mcp-pack --src ... --out ...
-    // --source-commit ...` without a subcommand; those still work. New
-    // features live under subcommands.
-    /// Path to the cloned kicad-symbols repo. Legacy top-level flag.
+    /// Path to the cloned kicad-symbols repo.
     #[arg(long, global = false)]
     src: Option<PathBuf>,
 
-    /// Output path for the built `symbols.sqlite`. Legacy top-level flag.
+    /// Output path for the built `symbols.sqlite`.
     #[arg(long, global = false)]
     out: Option<PathBuf>,
 
-    /// CERN git SHA the source was checked out at. Legacy top-level flag.
+    /// CERN git SHA the source was checked out at.
     #[arg(long, global = false)]
     source_commit: Option<String>,
 
@@ -50,27 +41,6 @@ struct Args {
     footprints_commit: Option<String>,
 }
 
-#[derive(Debug, Subcommand)]
-enum Command {
-    /// Merge generated symbols from tokito-api's `generated.sqlite`, populated
-    /// by the ingestion service, into a target served `symbols.sqlite`.
-    ///
-    /// The target file is opened read-write. Each revision from the source
-    /// is inserted via `tokito_symbols::generated::insert_revision`, which
-    /// is idempotent on `revision_id` + body match and rejects body drift
-    /// with a hard error. No writes go through the MCP surface.
-    #[command(name = "generated")]
-    Generated {
-        /// Target `symbols.sqlite` (opened read-write).
-        #[arg(long)]
-        db: PathBuf,
-
-        /// Source tokito-api `generated.sqlite` (opened read-only).
-        #[arg(long)]
-        source: PathBuf,
-    },
-}
-
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -80,15 +50,11 @@ fn main() -> anyhow::Result<()> {
 
     let args = Args::parse();
 
-    if let Some(Command::Generated { db, source }) = &args.command {
-        return run_generated_sync(db, source);
-    }
-
     let footprints = args
         .footprints_src
         .clone()
         .zip(args.footprints_commit.clone());
-    let args = LegacyArgs::try_from(args)?;
+    let args = BuildArgs::try_from(args)?;
     let t_total = Instant::now();
     let (items, errors) = ingest::ingest_all(&args.src);
     tracing::info!(
@@ -193,14 +159,14 @@ fn write_meta(conn: &rusqlite::Connection, key: &str, value: &str) -> rusqlite::
     Ok(())
 }
 
-/// Legacy top-level args coalesced from the flat CLI form.
-struct LegacyArgs {
+/// Build args, each required.
+struct BuildArgs {
     src: PathBuf,
     out: PathBuf,
     source_commit: String,
 }
 
-impl TryFrom<Args> for LegacyArgs {
+impl TryFrom<Args> for BuildArgs {
     type Error = anyhow::Error;
     fn try_from(a: Args) -> Result<Self, Self::Error> {
         let src = a
@@ -218,30 +184,4 @@ impl TryFrom<Args> for LegacyArgs {
             source_commit,
         })
     }
-}
-
-fn run_generated_sync(db: &std::path::Path, source: &std::path::Path) -> anyhow::Result<()> {
-    if !source.exists() {
-        anyhow::bail!("source generated.sqlite {source:?} does not exist");
-    }
-    if !db.exists() {
-        anyhow::bail!("target symbols.sqlite {db:?} does not exist; run the top-level pack first");
-    }
-    let t = Instant::now();
-    let mut conn = rusqlite::Connection::open(db)?;
-    conn.pragma_update(None, "foreign_keys", true)?;
-    // Release artifacts from before generated-symbol support remain valid
-    // official catalogs. Install the additive tables/triggers before merging.
-    conn.execute_batch(tokito_symbols::SCHEMA_SQL)?;
-    let tx = conn.transaction()?;
-    let count = generated_source::sync_from_ingestion(&tx, source)?;
-    tx.commit()?;
-    tracing::info!(
-        merged = count,
-        secs = t.elapsed().as_secs_f32(),
-        source = ?source,
-        target = ?db,
-        "generated sync done"
-    );
-    Ok(())
 }

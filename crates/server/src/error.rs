@@ -21,6 +21,10 @@ pub enum AppError {
     BadRequest(String),
     #[error("task join: {0}")]
     Join(#[from] tokio::task::JoinError),
+    /// tokito-api's generated catalog could not answer a lookup. Never
+    /// reported as `not_found`: the part may well exist.
+    #[error("generated catalog unavailable")]
+    GeneratedUnavailable,
 }
 
 #[derive(Serialize)]
@@ -59,6 +63,9 @@ impl IntoResponse for AppError {
             AppError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "io"),
             AppError::BadRequest(_) => (StatusCode::BAD_REQUEST, "bad_request"),
             AppError::Join(_) => (StatusCode::INTERNAL_SERVER_ERROR, "join"),
+            AppError::GeneratedUnavailable => {
+                (StatusCode::SERVICE_UNAVAILABLE, "generated_unavailable")
+            }
         };
         // Never leak internal detail (raw rusqlite / postcard / io strings) to
         // clients: on 5xx, log the full error server-side and return a generic

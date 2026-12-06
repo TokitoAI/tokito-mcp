@@ -1,0 +1,347 @@
+{
+  "1_published": {
+    "GET /v1/generated/gen_sha256_8238948061e2748a975d1a375e698ebfd473df4f3394322535c7ead065a5efa1": {
+      "body": {
+        "content_hash": "sha256:8238948061e2748a975d1a375e698ebfd473df4f3394322535c7ead065a5efa1",
+        "datasheet": "https://www.ti.com/lit/ds/symlink/tps5430.pdf",
+        "description": "3 A step-down converter, SO-PowerPAD-8",
+        "footprint": "Package_SO:TI_SO-PowerPAD-8_ThermalVias",
+        "keywords": "buck step-down regulator switching",
+        "library_id": {
+          "lib": "generated:texas-instruments",
+          "name": "TPS5430DDAR"
+        },
+        "part_id": {
+          "manufacturer_norm": "texas instruments",
+          "mpn": "TPS5430DDAR",
+          "package": "SO-PowerPAD-8"
+        },
+        "pin_count": 8,
+        "provenance": {
+          "content_hash": "sha256:8238948061e2748a975d1a375e698ebfd473df4f3394322535c7ead065a5efa1",
+          "evidence": {
+            "content_sha256": "83074fc1265c8e5c6639511bdb9f83e96c6e6f993613deadea0d09c3a12a2c07",
+            "datasheet_id": "ti-slvs632l",
+            "region_ids": [
+              "r_pin_table_01",
+              "r_pinout_01"
+            ]
+          },
+          "library_id": {
+            "lib": "generated:texas-instruments",
+            "name": "TPS5430DDAR"
+          },
+          "part_id": {
+            "manufacturer_norm": "texas instruments",
+            "mpn": "TPS5430DDAR",
+            "package": "SO-PowerPAD-8"
+          },
+          "pipeline": {
+            "compiler_version": "fixture-compiler@1",
+            "dsvire_index_version": "fixture-index@1",
+            "dsvire_model_ids": [
+              "fixture"
+            ],
+            "extractor_model": "fixture",
+            "extractor_version": "fixture-extractor@1",
+            "layout_policy_version": "fixture-layout@1"
+          },
+          "published_at": "2026-12-06T09:00:00Z",
+          "revision_id": "gen_sha256_8238948061e2748a975d1a375e698ebfd473df4f3394322535c7ead065a5efa1",
+          "status": "published"
+        },
+        "published_at": "2026-12-06T09:00:00Z",
+        "publisher": "tokito",
+        "reference_prefix": "U",
+        "revision_id": "gen_sha256_8238948061e2748a975d1a375e698ebfd473df4f3394322535c7ead065a5efa1",
+        "status": "published",
+        "superseded_by": null,
+        "symbol_tokito_sym": "(tokito_symbol_lib\n\t(version 20251024)\n\t(generator \"tokito_cache\")\n\t(symbol \"TPS5430DDAR\"\n\t\t(property \"Reference\" \"U\" (at 0 0 0))\n\t\t(property \"Value\" \"TPS5430DDAR\" (at 0 0 0))\n\t\t(property \"Datasheet\" \"https://www.ti.com/lit/ds/symlink/tps5430.pdf\" (at 0 0 0))\n\t\t(property \"Description\" \"3 A step-down converter, SO-PowerPAD-8\" (at 0 0 0))\n\t\t(property \"Footprint\" \"Package_SO:TI_SO-PowerPAD-8_ThermalVias\" (at 0 0 0))\n\t\t(property \"MPN\" \"TPS5430DDAR\" (at 0 0 0))\n\t\t(property \"Manufacturer\" \"Texas Instruments\" (at 0 0 0))\n\t\t(property \"package\" \"SO-PowerPAD-8\" (at 0 0 0))\n\t\t(property \"ki_keywords\" \"buck step-down regulator switching\" (at 0 0 0))\n\t\t(property \"ki_fp_filters\" \"TI*SO*PowerPAD*\" (at 0 0 0))\n\t\t(symbol \"TPS5430DDAR_0_1\"\n\t\t\t(rectangle (start -7.62 7.62) (end 7.62 -7.62) (stroke (width 0.254) (type default)) (fill (type background))))\n\t\t(symbol \"TPS5430DDAR_1_1\"\n\t\t\t(pin power_in line (at -10.16 3.81 0) (length 2.54) (name \"VIN\") (number \"7\"))\n\t\t\t(pin input line (at -10.16 1.27 0) (length 2.54) (name \"ENA\") (number \"5\"))\n\t\t\t(pin passive line (at -10.16 -1.27 0) (length 2.54) (name \"NC\") (number \"2\"))\n\t\t\t(pin passive line (at -10.16 -3.81 0) (length 2.54) (name \"NC\") (number \"3\"))\n\t\t\t(pin power_in line (at 10.16 3.81 180) (length 2.54) (name \"GND\") (number \"6\"))\n\t\t\t(pin input line (at 10.16 1.27 180) (length 2.54) (name \"VSENSE\") (number \"4\"))\n\t\t\t(pin passive line (at 10.16 -1.27 180) (length 2.54) (name \"BOOT\") (number \"1\"))\n\t\t\t(pin power_out line (at 10.16 -3.81 180) (length 2.54) (name \"PH\") (number \"8\"))))\n)\n",
+        "visibility": "public",
+        "withdrawn": null
+      },
+      "status": 200
+    },
+    "GET /v1/generated/resolve?manufacturer=Texas%20Instruments&mpn=TPS5430DDAR&package=SO-PowerPAD-8": {
+      "body": {
+        "revision_id": "gen_sha256_8238948061e2748a975d1a375e698ebfd473df4f3394322535c7ead065a5efa1",
+        "schema_version": "tokito.generated-current.v1"
+      },
+      "status": 200
+    },
+    "GET /v1/generated/search?q=TPS5430DDAR&limit=20": {
+      "body": {
+        "items": [
+          {
+            "description": "3 A step-down converter, SO-PowerPAD-8",
+            "keywords": "buck step-down regulator switching",
+            "lib": "generated:texas-instruments",
+            "name": "TPS5430DDAR",
+            "pin_count": 8,
+            "reference_prefix": "U",
+            "revision_id": "gen_sha256_8238948061e2748a975d1a375e698ebfd473df4f3394322535c7ead065a5efa1"
+          }
+        ],
+        "schema_version": "tokito.generated-search.v1"
+      },
+      "status": 200
+    },
+    "GET /v1/generated/symbols/generated:texas-instruments/TPS5430DDAR": {
+      "body": {
+        "revision_id": "gen_sha256_8238948061e2748a975d1a375e698ebfd473df4f3394322535c7ead065a5efa1",
+        "schema_version": "tokito.generated-current.v1"
+      },
+      "status": 200
+    }
+  },
+  "2_withdrawn": {
+    "GET /v1/generated/gen_sha256_8238948061e2748a975d1a375e698ebfd473df4f3394322535c7ead065a5efa1": {
+      "body": {
+        "content_hash": "sha256:8238948061e2748a975d1a375e698ebfd473df4f3394322535c7ead065a5efa1",
+        "datasheet": "https://www.ti.com/lit/ds/symlink/tps5430.pdf",
+        "description": "3 A step-down converter, SO-PowerPAD-8",
+        "footprint": "Package_SO:TI_SO-PowerPAD-8_ThermalVias",
+        "keywords": "buck step-down regulator switching",
+        "library_id": {
+          "lib": "generated:texas-instruments",
+          "name": "TPS5430DDAR"
+        },
+        "part_id": {
+          "manufacturer_norm": "texas instruments",
+          "mpn": "TPS5430DDAR",
+          "package": "SO-PowerPAD-8"
+        },
+        "pin_count": 8,
+        "provenance": {
+          "content_hash": "sha256:8238948061e2748a975d1a375e698ebfd473df4f3394322535c7ead065a5efa1",
+          "evidence": {
+            "content_sha256": "83074fc1265c8e5c6639511bdb9f83e96c6e6f993613deadea0d09c3a12a2c07",
+            "datasheet_id": "ti-slvs632l",
+            "region_ids": [
+              "r_pin_table_01",
+              "r_pinout_01"
+            ]
+          },
+          "library_id": {
+            "lib": "generated:texas-instruments",
+            "name": "TPS5430DDAR"
+          },
+          "part_id": {
+            "manufacturer_norm": "texas instruments",
+            "mpn": "TPS5430DDAR",
+            "package": "SO-PowerPAD-8"
+          },
+          "pipeline": {
+            "compiler_version": "fixture-compiler@1",
+            "dsvire_index_version": "fixture-index@1",
+            "dsvire_model_ids": [
+              "fixture"
+            ],
+            "extractor_model": "fixture",
+            "extractor_version": "fixture-extractor@1",
+            "layout_policy_version": "fixture-layout@1"
+          },
+          "published_at": "2026-12-06T09:00:00Z",
+          "revision_id": "gen_sha256_8238948061e2748a975d1a375e698ebfd473df4f3394322535c7ead065a5efa1",
+          "status": "published"
+        },
+        "published_at": "2026-12-06T09:00:00Z",
+        "publisher": "tokito",
+        "reference_prefix": "U",
+        "revision_id": "gen_sha256_8238948061e2748a975d1a375e698ebfd473df4f3394322535c7ead065a5efa1",
+        "status": "published",
+        "superseded_by": null,
+        "symbol_tokito_sym": "(tokito_symbol_lib\n\t(version 20251024)\n\t(generator \"tokito_cache\")\n\t(symbol \"TPS5430DDAR\"\n\t\t(property \"Reference\" \"U\" (at 0 0 0))\n\t\t(property \"Value\" \"TPS5430DDAR\" (at 0 0 0))\n\t\t(property \"Datasheet\" \"https://www.ti.com/lit/ds/symlink/tps5430.pdf\" (at 0 0 0))\n\t\t(property \"Description\" \"3 A step-down converter, SO-PowerPAD-8\" (at 0 0 0))\n\t\t(property \"Footprint\" \"Package_SO:TI_SO-PowerPAD-8_ThermalVias\" (at 0 0 0))\n\t\t(property \"MPN\" \"TPS5430DDAR\" (at 0 0 0))\n\t\t(property \"Manufacturer\" \"Texas Instruments\" (at 0 0 0))\n\t\t(property \"package\" \"SO-PowerPAD-8\" (at 0 0 0))\n\t\t(property \"ki_keywords\" \"buck step-down regulator switching\" (at 0 0 0))\n\t\t(property \"ki_fp_filters\" \"TI*SO*PowerPAD*\" (at 0 0 0))\n\t\t(symbol \"TPS5430DDAR_0_1\"\n\t\t\t(rectangle (start -7.62 7.62) (end 7.62 -7.62) (stroke (width 0.254) (type default)) (fill (type background))))\n\t\t(symbol \"TPS5430DDAR_1_1\"\n\t\t\t(pin power_in line (at -10.16 3.81 0) (length 2.54) (name \"VIN\") (number \"7\"))\n\t\t\t(pin input line (at -10.16 1.27 0) (length 2.54) (name \"ENA\") (number \"5\"))\n\t\t\t(pin passive line (at -10.16 -1.27 0) (length 2.54) (name \"NC\") (number \"2\"))\n\t\t\t(pin passive line (at -10.16 -3.81 0) (length 2.54) (name \"NC\") (number \"3\"))\n\t\t\t(pin power_in line (at 10.16 3.81 180) (length 2.54) (name \"GND\") (number \"6\"))\n\t\t\t(pin input line (at 10.16 1.27 180) (length 2.54) (name \"VSENSE\") (number \"4\"))\n\t\t\t(pin passive line (at 10.16 -1.27 180) (length 2.54) (name \"BOOT\") (number \"1\"))\n\t\t\t(pin power_out line (at 10.16 -3.81 180) (length 2.54) (name \"PH\") (number \"8\"))))\n)\n",
+        "visibility": "public",
+        "withdrawn": {
+          "actor": "00000000-0000-4000-8000-000000000001",
+          "at": "2026-12-06T09:15:00Z",
+          "reason": "fixture: ENA read from the wrong pin-table row"
+        }
+      },
+      "status": 200
+    },
+    "GET /v1/generated/resolve?manufacturer=Texas%20Instruments&mpn=TPS5430DDAR&package=SO-PowerPAD-8": {
+      "body": {
+        "status": "not_found"
+      },
+      "status": 404
+    },
+    "GET /v1/generated/search?q=TPS5430DDAR&limit=20": {
+      "body": {
+        "items": [],
+        "schema_version": "tokito.generated-search.v1"
+      },
+      "status": 200
+    },
+    "POST /v1/generated/gen_sha256_8238948061e2748a975d1a375e698ebfd473df4f3394322535c7ead065a5efa1/withdraw": {
+      "body": {
+        "at": "2026-12-06T09:15:00Z",
+        "revision_id": "gen_sha256_8238948061e2748a975d1a375e698ebfd473df4f3394322535c7ead065a5efa1",
+        "status": "withdrawn"
+      },
+      "status": 200
+    }
+  },
+  "3_superseded": {
+    "GET /v1/generated/gen_sha256_8238948061e2748a975d1a375e698ebfd473df4f3394322535c7ead065a5efa1": {
+      "body": {
+        "content_hash": "sha256:8238948061e2748a975d1a375e698ebfd473df4f3394322535c7ead065a5efa1",
+        "datasheet": "https://www.ti.com/lit/ds/symlink/tps5430.pdf",
+        "description": "3 A step-down converter, SO-PowerPAD-8",
+        "footprint": "Package_SO:TI_SO-PowerPAD-8_ThermalVias",
+        "keywords": "buck step-down regulator switching",
+        "library_id": {
+          "lib": "generated:texas-instruments",
+          "name": "TPS5430DDAR"
+        },
+        "part_id": {
+          "manufacturer_norm": "texas instruments",
+          "mpn": "TPS5430DDAR",
+          "package": "SO-PowerPAD-8"
+        },
+        "pin_count": 8,
+        "provenance": {
+          "content_hash": "sha256:8238948061e2748a975d1a375e698ebfd473df4f3394322535c7ead065a5efa1",
+          "evidence": {
+            "content_sha256": "83074fc1265c8e5c6639511bdb9f83e96c6e6f993613deadea0d09c3a12a2c07",
+            "datasheet_id": "ti-slvs632l",
+            "region_ids": [
+              "r_pin_table_01",
+              "r_pinout_01"
+            ]
+          },
+          "library_id": {
+            "lib": "generated:texas-instruments",
+            "name": "TPS5430DDAR"
+          },
+          "part_id": {
+            "manufacturer_norm": "texas instruments",
+            "mpn": "TPS5430DDAR",
+            "package": "SO-PowerPAD-8"
+          },
+          "pipeline": {
+            "compiler_version": "fixture-compiler@1",
+            "dsvire_index_version": "fixture-index@1",
+            "dsvire_model_ids": [
+              "fixture"
+            ],
+            "extractor_model": "fixture",
+            "extractor_version": "fixture-extractor@1",
+            "layout_policy_version": "fixture-layout@1"
+          },
+          "published_at": "2026-12-06T09:00:00Z",
+          "revision_id": "gen_sha256_8238948061e2748a975d1a375e698ebfd473df4f3394322535c7ead065a5efa1",
+          "status": "published"
+        },
+        "published_at": "2026-12-06T09:00:00Z",
+        "publisher": "tokito",
+        "reference_prefix": "U",
+        "revision_id": "gen_sha256_8238948061e2748a975d1a375e698ebfd473df4f3394322535c7ead065a5efa1",
+        "status": "published",
+        "superseded_by": "gen_sha256_d7c03d4c5c41c49a9f61dbe8fcc4ace0a4e9e9dbc1f5148f02f5ea7b1ba8e8b5",
+        "symbol_tokito_sym": "(tokito_symbol_lib\n\t(version 20251024)\n\t(generator \"tokito_cache\")\n\t(symbol \"TPS5430DDAR\"\n\t\t(property \"Reference\" \"U\" (at 0 0 0))\n\t\t(property \"Value\" \"TPS5430DDAR\" (at 0 0 0))\n\t\t(property \"Datasheet\" \"https://www.ti.com/lit/ds/symlink/tps5430.pdf\" (at 0 0 0))\n\t\t(property \"Description\" \"3 A step-down converter, SO-PowerPAD-8\" (at 0 0 0))\n\t\t(property \"Footprint\" \"Package_SO:TI_SO-PowerPAD-8_ThermalVias\" (at 0 0 0))\n\t\t(property \"MPN\" \"TPS5430DDAR\" (at 0 0 0))\n\t\t(property \"Manufacturer\" \"Texas Instruments\" (at 0 0 0))\n\t\t(property \"package\" \"SO-PowerPAD-8\" (at 0 0 0))\n\t\t(property \"ki_keywords\" \"buck step-down regulator switching\" (at 0 0 0))\n\t\t(property \"ki_fp_filters\" \"TI*SO*PowerPAD*\" (at 0 0 0))\n\t\t(symbol \"TPS5430DDAR_0_1\"\n\t\t\t(rectangle (start -7.62 7.62) (end 7.62 -7.62) (stroke (width 0.254) (type default)) (fill (type background))))\n\t\t(symbol \"TPS5430DDAR_1_1\"\n\t\t\t(pin power_in line (at -10.16 3.81 0) (length 2.54) (name \"VIN\") (number \"7\"))\n\t\t\t(pin input line (at -10.16 1.27 0) (length 2.54) (name \"ENA\") (number \"5\"))\n\t\t\t(pin passive line (at -10.16 -1.27 0) (length 2.54) (name \"NC\") (number \"2\"))\n\t\t\t(pin passive line (at -10.16 -3.81 0) (length 2.54) (name \"NC\") (number \"3\"))\n\t\t\t(pin power_in line (at 10.16 3.81 180) (length 2.54) (name \"GND\") (number \"6\"))\n\t\t\t(pin input line (at 10.16 1.27 180) (length 2.54) (name \"VSENSE\") (number \"4\"))\n\t\t\t(pin passive line (at 10.16 -1.27 180) (length 2.54) (name \"BOOT\") (number \"1\"))\n\t\t\t(pin power_out line (at 10.16 -3.81 180) (length 2.54) (name \"PH\") (number \"8\"))))\n)\n",
+        "visibility": "public",
+        "withdrawn": {
+          "actor": "00000000-0000-4000-8000-000000000001",
+          "at": "2026-12-06T09:15:00Z",
+          "reason": "fixture: ENA read from the wrong pin-table row"
+        }
+      },
+      "status": 200
+    },
+    "GET /v1/generated/gen_sha256_d7c03d4c5c41c49a9f61dbe8fcc4ace0a4e9e9dbc1f5148f02f5ea7b1ba8e8b5": {
+      "body": {
+        "content_hash": "sha256:d7c03d4c5c41c49a9f61dbe8fcc4ace0a4e9e9dbc1f5148f02f5ea7b1ba8e8b5",
+        "datasheet": "https://www.ti.com/lit/ds/symlink/tps5430.pdf",
+        "description": "3 A, 5.5 V to 36 V input step-down converter, SO-PowerPAD-8",
+        "footprint": "Package_SO:TI_SO-PowerPAD-8_ThermalVias",
+        "keywords": "buck step-down regulator switching",
+        "library_id": {
+          "lib": "generated:texas-instruments",
+          "name": "TPS5430DDAR"
+        },
+        "part_id": {
+          "manufacturer_norm": "texas instruments",
+          "mpn": "TPS5430DDAR",
+          "package": "SO-PowerPAD-8"
+        },
+        "pin_count": 8,
+        "provenance": {
+          "content_hash": "sha256:d7c03d4c5c41c49a9f61dbe8fcc4ace0a4e9e9dbc1f5148f02f5ea7b1ba8e8b5",
+          "evidence": {
+            "content_sha256": "83074fc1265c8e5c6639511bdb9f83e96c6e6f993613deadea0d09c3a12a2c07",
+            "datasheet_id": "ti-slvs632l",
+            "region_ids": [
+              "r_pin_table_01",
+              "r_pinout_01"
+            ]
+          },
+          "library_id": {
+            "lib": "generated:texas-instruments",
+            "name": "TPS5430DDAR"
+          },
+          "part_id": {
+            "manufacturer_norm": "texas instruments",
+            "mpn": "TPS5430DDAR",
+            "package": "SO-PowerPAD-8"
+          },
+          "pipeline": {
+            "compiler_version": "fixture-compiler@1",
+            "dsvire_index_version": "fixture-index@1",
+            "dsvire_model_ids": [
+              "fixture"
+            ],
+            "extractor_model": "fixture",
+            "extractor_version": "fixture-extractor@1",
+            "layout_policy_version": "fixture-layout@1"
+          },
+          "published_at": "2026-12-06T09:30:00Z",
+          "revision_id": "gen_sha256_d7c03d4c5c41c49a9f61dbe8fcc4ace0a4e9e9dbc1f5148f02f5ea7b1ba8e8b5",
+          "status": "published"
+        },
+        "published_at": "2026-12-06T09:30:00Z",
+        "publisher": "tokito",
+        "reference_prefix": "U",
+        "revision_id": "gen_sha256_d7c03d4c5c41c49a9f61dbe8fcc4ace0a4e9e9dbc1f5148f02f5ea7b1ba8e8b5",
+        "status": "published",
+        "superseded_by": null,
+        "symbol_tokito_sym": "(tokito_symbol_lib\n\t(version 20251024)\n\t(generator \"tokito_cache\")\n\t(symbol \"TPS5430DDAR\"\n\t\t(property \"Reference\" \"U\" (at 0 0 0))\n\t\t(property \"Value\" \"TPS5430DDAR\" (at 0 0 0))\n\t\t(property \"Datasheet\" \"https://www.ti.com/lit/ds/symlink/tps5430.pdf\" (at 0 0 0))\n\t\t(property \"Description\" \"3 A, 5.5 V to 36 V input step-down converter, SO-PowerPAD-8\" (at 0 0 0))\n\t\t(property \"Footprint\" \"Package_SO:TI_SO-PowerPAD-8_ThermalVias\" (at 0 0 0))\n\t\t(property \"MPN\" \"TPS5430DDAR\" (at 0 0 0))\n\t\t(property \"Manufacturer\" \"Texas Instruments\" (at 0 0 0))\n\t\t(property \"package\" \"SO-PowerPAD-8\" (at 0 0 0))\n\t\t(property \"ki_keywords\" \"buck step-down regulator switching\" (at 0 0 0))\n\t\t(property \"ki_fp_filters\" \"TI*SO*PowerPAD*\" (at 0 0 0))\n\t\t(symbol \"TPS5430DDAR_0_1\"\n\t\t\t(rectangle (start -7.62 7.62) (end 7.62 -7.62) (stroke (width 0.254) (type default)) (fill (type background))))\n\t\t(symbol \"TPS5430DDAR_1_1\"\n\t\t\t(pin power_in line (at -10.16 3.81 0) (length 2.54) (name \"VIN\") (number \"7\"))\n\t\t\t(pin input line (at -10.16 1.27 0) (length 2.54) (name \"ENA\") (number \"5\"))\n\t\t\t(pin passive line (at -10.16 -1.27 0) (length 2.54) (name \"NC\") (number \"2\"))\n\t\t\t(pin passive line (at -10.16 -3.81 0) (length 2.54) (name \"NC\") (number \"3\"))\n\t\t\t(pin power_in line (at 10.16 3.81 180) (length 2.54) (name \"GND\") (number \"6\"))\n\t\t\t(pin input line (at 10.16 1.27 180) (length 2.54) (name \"VSENSE\") (number \"4\"))\n\t\t\t(pin passive line (at 10.16 -1.27 180) (length 2.54) (name \"BOOT\") (number \"1\"))\n\t\t\t(pin power_out line (at 10.16 -3.81 180) (length 2.54) (name \"PH\") (number \"8\"))))\n)\n",
+        "visibility": "public",
+        "withdrawn": null
+      },
+      "status": 200
+    },
+    "GET /v1/generated/resolve?manufacturer=Texas%20Instruments&mpn=TPS5430DDAR&package=SO-PowerPAD-8": {
+      "body": {
+        "revision_id": "gen_sha256_d7c03d4c5c41c49a9f61dbe8fcc4ace0a4e9e9dbc1f5148f02f5ea7b1ba8e8b5",
+        "schema_version": "tokito.generated-current.v1"
+      },
+      "status": 200
+    },
+    "GET /v1/generated/search?q=TPS5430DDAR&limit=20": {
+      "body": {
+        "items": [
+          {
+            "description": "3 A, 5.5 V to 36 V input step-down converter, SO-PowerPAD-8",
+            "keywords": "buck step-down regulator switching",
+            "lib": "generated:texas-instruments",
+            "name": "TPS5430DDAR",
+            "pin_count": 8,
+            "reference_prefix": "U",
+            "revision_id": "gen_sha256_d7c03d4c5c41c49a9f61dbe8fcc4ace0a4e9e9dbc1f5148f02f5ea7b1ba8e8b5"
+          }
+        ],
+        "schema_version": "tokito.generated-search.v1"
+      },
+      "status": 200
+    },
+    "GET /v1/generated/symbols/generated:texas-instruments/TPS5430DDAR": {
+      "body": {
+        "revision_id": "gen_sha256_d7c03d4c5c41c49a9f61dbe8fcc4ace0a4e9e9dbc1f5148f02f5ea7b1ba8e8b5",
+        "schema_version": "tokito.generated-current.v1"
+      },
+      "status": 200
+    }
+  }
+}

@@ -4,6 +4,7 @@
 //! routes testable end-to-end without binding a TCP port.
 
 pub mod error;
+pub mod generated_api;
 pub mod mcp;
 pub mod part_offer_query;
 pub mod rest;

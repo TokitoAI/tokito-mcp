@@ -4,26 +4,40 @@
 //! handle is `Send` (with bundled SQLite in serialized mode) but not `Sync`.
 //! Handlers move the conn into `spawn_blocking` so the tokio runtime
 //! isn't blocked on SQL.
+//!
+//! The official catalog is the baked SQLite artifact. Generated symbols come
+//! from tokito-api on demand through [`GeneratedApi`]; without one configured
+//! there is no generated catalog, so search returns official rows and
+//! generated lookups find nothing.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 use serde::Serialize;
-use std::collections::HashSet;
-use tokito_symbols::model::{Source, SymbolRef};
+use serde_json::Value;
+use tokito_symbols::{
+    model::{ResolvedSymbol, SymbolRef},
+    part_id::PartId,
+    Error as SymErr,
+};
 
 use crate::error::AppError;
+use crate::generated_api::{GeneratedApi, GeneratedStatus, GENERATED_LIB_PREFIX};
+
+/// Reciprocal-rank-fusion constant, as in tokito-api's `fuse`.
+const RRF_K: f64 = 60.0;
+/// `degraded` marker for a search whose generated half failed.
+pub const GENERATED_UNAVAILABLE: &str = "generated_unavailable";
 
 #[derive(Clone)]
 pub struct AppState {
     pub conn: Arc<Mutex<Connection>>,
-    /// Optional live generated-symbol catalog. In production the ingestion
-    /// service owns this file and MCP opens it read-only; ordinary catalog
-    /// queries continue to use the immutable release artifact in `conn`.
-    pub generated_conn: Arc<RwLock<Option<Arc<Mutex<Connection>>>>>,
     pub resolver: tokito_symbols::resolver::Resolver,
     pub manifest: Arc<Manifest>,
+    /// tokito-api's generated catalog, when configured.
+    pub generated: Option<Arc<GeneratedApi>>,
 }
 
 /// What `/v1/manifest` returns. Loaded from the `meta` table at boot.
@@ -37,125 +51,193 @@ pub struct Manifest {
     pub generated_at: Option<String>,
 }
 
+/// A merged search answer. `degraded` lists what could not be searched.
+#[derive(Debug)]
+pub struct SearchResult {
+    pub items: Vec<SymbolRef>,
+    pub degraded: Vec<&'static str>,
+}
+
+/// The two ways `get_symbol_provenance` names a revision.
+pub enum ProvenanceKey {
+    Revision(String),
+    Symbol { lib: String, name: String },
+}
+
 impl AppState {
     pub fn open(db_path: &Path, cache_capacity: u64) -> Result<Self, AppError> {
-        Self::open_with_generated(db_path, None, cache_capacity)
-    }
-
-    pub fn open_with_generated(
-        db_path: &Path,
-        generated_db_path: Option<&Path>,
-        cache_capacity: u64,
-    ) -> Result<Self, AppError> {
         let conn = tokito_symbols::db::open_read_only(db_path)?;
-        let generated_conn = generated_db_path.and_then(open_optional_generated_catalog);
         let manifest = load_manifest(&conn);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
-            generated_conn: Arc::new(RwLock::new(generated_conn)),
             resolver: tokito_symbols::resolver::Resolver::new(cache_capacity),
             manifest: Arc::new(manifest),
+            generated: None,
         })
     }
 
-    /// Select the live generated catalog when configured. This keeps the
-    /// public server read-only while allowing committed ingestion revisions to
-    /// become visible without rebuilding or restarting the MCP image.
-    pub fn generated_connection(&self) -> Arc<Mutex<Connection>> {
-        self.generated_conn
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-            .unwrap_or_else(|| self.conn.clone())
+    pub fn with_generated(mut self, api: GeneratedApi) -> Self {
+        self.generated = Some(Arc::new(api));
+        self
     }
 
-    pub fn connection_for_lib(&self, lib: &str) -> Arc<Mutex<Connection>> {
-        if lib.starts_with(tokito_symbols::resolver::GENERATED_LIB_PREFIX) {
-            self.generated_connection()
-        } else {
-            self.conn.clone()
-        }
+    pub fn generated_status(&self) -> GeneratedStatus {
+        self.generated
+            .as_ref()
+            .map(|api| api.status())
+            .unwrap_or_default()
     }
 
-    /// Search the immutable catalog plus the live generated catalog, when one
-    /// is configured. Generated rows in the baked catalog are ignored in that
-    /// mode so superseded runtime data cannot leak through stale image state.
-    pub fn search_catalogs(
+    /// Search the official catalog and, concurrently, tokito-api's generated
+    /// catalog, then fuse the two rankings (see [`fuse`]). A `lib` filter
+    /// reaches the generated catalog only when it names a `generated:`
+    /// library. If the generated half fails or runs past its budget, the
+    /// official rows come back with `degraded: ["generated_unavailable"]`.
+    pub async fn search(
         &self,
-        query: &str,
+        query: String,
         limit: u32,
-        lib_filter: Option<&str>,
-    ) -> tokito_symbols::Result<Vec<SymbolRef>> {
-        let mut items = {
-            let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-            tokito_symbols::search::search(
-                &conn,
-                tokito_symbols::search::SearchOpts {
-                    query,
-                    limit,
-                    lib_filter,
-                },
-            )?
-        };
-
-        let generated_conn = self
-            .generated_conn
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        if let Some(generated_conn) = generated_conn {
-            items.retain(|item| item.source == Source::Official);
-            let conn = generated_conn.lock().unwrap_or_else(|p| p.into_inner());
-            let mut generated = tokito_symbols::search::search(
-                &conn,
-                tokito_symbols::search::SearchOpts {
-                    query,
-                    limit,
-                    lib_filter,
-                },
-            )?;
-            generated.retain(|item| item.source == Source::Generated);
-            items.extend(generated);
-        }
-
-        items.sort_by(|a, b| {
-            a.score
-                .total_cmp(&b.score)
-                .then_with(|| a.lib.cmp(&b.lib))
-                .then_with(|| a.name.cmp(&b.name))
+        lib: Option<String>,
+    ) -> Result<SearchResult, AppError> {
+        let generated = self.generated.clone().filter(|_| {
+            lib.as_deref()
+                .is_none_or(|lib| lib.starts_with(GENERATED_LIB_PREFIX))
         });
-        let mut seen = HashSet::new();
-        items.retain(|item| seen.insert((item.lib.clone(), item.name.clone())));
-        items.truncate(limit as usize);
-        Ok(items)
+        let official = {
+            let conn = self.conn.clone();
+            let (query, lib) = (query.clone(), lib.clone());
+            tokio::task::spawn_blocking(move || {
+                let conn = conn.lock().unwrap_or_else(|p| p.into_inner());
+                tokito_symbols::search::search(
+                    &conn,
+                    tokito_symbols::search::SearchOpts {
+                        query: &query,
+                        limit,
+                        lib_filter: lib.as_deref(),
+                    },
+                )
+            })
+        };
+        // With a lib filter the API cannot narrow, so ask for its full page
+        // and keep that library's rows.
+        let generated_limit = if lib.is_some() { 200 } else { limit };
+        let generated = async {
+            match generated {
+                Some(api) => Some(api.search(&query, generated_limit).await),
+                None => None,
+            }
+        };
+        let (official, generated) = tokio::join!(official, generated);
+        let official = official??;
+        let mut degraded = Vec::new();
+        let generated = match generated {
+            Some(Ok(mut rows)) => {
+                if let Some(lib) = lib.as_deref() {
+                    rows.retain(|row| row.lib == lib);
+                }
+                rows
+            }
+            Some(Err(_)) => {
+                degraded.push(GENERATED_UNAVAILABLE);
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+        Ok(SearchResult {
+            items: fuse([official, generated], limit as usize),
+            degraded,
+        })
     }
 
-    /// Atomically replace the optional generated catalog connection. Existing
-    /// requests retain their `Arc` to the previous immutable file while new
-    /// requests observe the newly validated pack.
-    pub fn reload_generated(&self, path: &Path) -> bool {
-        let Some(connection) = open_optional_generated_catalog(path) else {
-            return false;
+    /// One symbol by `(lib, name)`: `generated:` libraries from tokito-api,
+    /// every other library from the official catalog.
+    pub async fn get_symbol(
+        &self,
+        lib: String,
+        name: String,
+    ) -> Result<Arc<ResolvedSymbol>, AppError> {
+        if lib.starts_with(GENERATED_LIB_PREFIX) {
+            let found = match &self.generated {
+                Some(api) => api
+                    .symbol(&lib, &name)
+                    .await
+                    .map_err(|_| AppError::GeneratedUnavailable)?,
+                None => None,
+            };
+            return found.ok_or(AppError::Symbols(SymErr::SymbolNotFound { lib, name }));
+        }
+        let conn = self.conn.clone();
+        let resolver = self.resolver.clone();
+        let resolved = tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap_or_else(|p| p.into_inner());
+            resolver.resolve(&conn, &lib, &name)
+        })
+        .await??;
+        Ok(resolved)
+    }
+
+    /// The current generated revision of an exact part identity.
+    pub async fn resolve_by_mpn(
+        &self,
+        part: &PartId,
+    ) -> Result<Option<Arc<ResolvedSymbol>>, AppError> {
+        match &self.generated {
+            Some(api) => api
+                .resolve_by_mpn(part)
+                .await
+                .map_err(|_| AppError::GeneratedUnavailable),
+            None => Ok(None),
+        }
+    }
+
+    /// The provenance record, plus `withdrawn` and `superseded_by`.
+    pub async fn provenance(&self, key: &ProvenanceKey) -> Result<Option<Value>, AppError> {
+        let Some(api) = &self.generated else {
+            return Ok(None);
         };
-        *self
-            .generated_conn
-            .write()
-            .unwrap_or_else(|p| p.into_inner()) = Some(connection);
-        true
+        match key {
+            ProvenanceKey::Revision(id) => api.provenance_for_revision(id).await,
+            ProvenanceKey::Symbol { lib, name } => api.provenance_for_symbol(lib, name).await,
+        }
+        .map_err(|_| AppError::GeneratedUnavailable)
     }
 }
 
-/// The live generated catalog is an optional production overlay. An ingestion
-/// rollout may create its SQLite file before publishing its schema, so a bad
-/// optional overlay must not take down the immutable catalog service.
-fn open_optional_generated_catalog(path: &Path) -> Option<Arc<Mutex<Connection>>> {
-    match tokito_symbols::db::open_read_only(path) {
-        Ok(connection) => Some(Arc::new(Mutex::new(connection))),
-        Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "ignoring unavailable generated catalog");
-            None
+/// Merge ranked lists by reciprocal rank fusion: a row at 1-based rank `r`
+/// in a list scores `1 / (60 + r)`, summed over the lists it appears in.
+/// BM25 and Postgres ranks are not comparable, so only positions are used.
+/// Rows dedupe on `(lib, name)`; ties sort by `lib`, then `name`. `score` is
+/// set to the negated fused value, so it stays lower-is-better and is
+/// comparable only within one response.
+pub fn fuse<const N: usize>(lists: [Vec<SymbolRef>; N], limit: usize) -> Vec<SymbolRef> {
+    let mut fused: HashMap<(String, String), (f64, SymbolRef)> = HashMap::new();
+    for list in lists {
+        let mut seen = HashSet::new();
+        let mut rank = 0usize;
+        for row in list {
+            let key = (row.lib.clone(), row.name.clone());
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            rank += 1;
+            let rrf = 1.0 / (RRF_K + rank as f64);
+            fused.entry(key).or_insert((0.0, row)).0 += rrf;
         }
     }
+    let mut rows: Vec<(f64, SymbolRef)> = fused.into_values().collect();
+    rows.sort_by(|(a_score, a), (b_score, b)| {
+        b_score
+            .total_cmp(a_score)
+            .then_with(|| a.lib.cmp(&b.lib))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    rows.truncate(limit);
+    rows.into_iter()
+        .map(|(score, mut row)| {
+            row.score = -score as f32;
+            row
+        })
+        .collect()
 }
 
 fn load_manifest(conn: &Connection) -> Manifest {
@@ -183,13 +265,51 @@ fn load_manifest(conn: &Connection) -> Manifest {
 
 #[cfg(test)]
 mod tests {
-    use super::open_optional_generated_catalog;
+    use super::fuse;
+    use tokito_symbols::model::{Source, SymbolRef};
+
+    fn row(lib: &str, name: &str, source: Source) -> SymbolRef {
+        SymbolRef {
+            lib: lib.into(),
+            name: name.into(),
+            ref_des: "U".into(),
+            description: String::new(),
+            keywords: String::new(),
+            pin_count: 8,
+            score: 0.0,
+            source,
+        }
+    }
 
     #[test]
-    fn uninitialized_optional_generated_catalog_is_ignored() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        rusqlite::Connection::open(file.path()).unwrap();
+    fn fuse_interleaves_by_rank_and_scores_lower_is_better() {
+        let official = vec![
+            row("Amp", "A1", Source::Official),
+            row("Amp", "A2", Source::Official),
+        ];
+        let generated = vec![row("generated:ti", "G1", Source::Generated)];
+        let merged = fuse([official, generated], 10);
+        let names: Vec<_> = merged.iter().map(|r| r.name.as_str()).collect();
+        // A1 and G1 tie at rank 1 (1/61); the tie breaks on lib.
+        assert_eq!(names, ["A1", "G1", "A2"]);
+        assert!((merged[0].score + 1.0 / 61.0).abs() < 1e-6);
+        assert!(merged[0].score <= merged[1].score && merged[1].score < merged[2].score);
+        assert_eq!(merged[1].source, Source::Generated);
+    }
 
-        assert!(open_optional_generated_catalog(file.path()).is_none());
+    #[test]
+    fn fuse_dedupes_on_lib_and_name_and_truncates() {
+        let a = vec![
+            row("L", "X", Source::Official),
+            row("L", "Y", Source::Official),
+        ];
+        let b = vec![
+            row("L", "Y", Source::Official),
+            row("L", "Z", Source::Official),
+        ];
+        let merged = fuse([a, b], 2);
+        let names: Vec<_> = merged.iter().map(|r| r.name.as_str()).collect();
+        // Y is rank 2 in one list and rank 1 in the other: 1/62 + 1/61.
+        assert_eq!(names, ["Y", "X"]);
     }
 }
