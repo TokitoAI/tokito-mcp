@@ -23,10 +23,11 @@ crates/
   pack/      # CLI: walk kicad-symbols → emit symbols.sqlite + manifest.json + build.log
 ```
 
-The server always opens catalogs read-only. Release images contain the
-immutable official catalog; production may additionally mount the ingestion
-service's generated catalog with `TOKITO_MCP_GENERATED_DB`. MCP never accepts
-writes.
+The server opens the official catalog read-only; release images contain it.
+Generated symbols (published DS-ViRe symbols) live only in Tokito Cloud
+(tokito-api). When its URL and read token are configured, the server asks the
+API for them on each request; it keeps no copy and runs no background sync. MCP
+never accepts writes.
 
 ## Quick start
 
@@ -74,13 +75,47 @@ Seven tools:
 
 | Tool | Purpose |
 |------|---------|
-| `search_symbols` | FTS5 ranked search across symbol name, description, keywords (`{query, limit}`) |
+| `search_symbols` | Ranked search across symbol name, description, keywords (`{query, limit, lib?}`). Official and generated hits are merged by reciprocal rank fusion; see [Search ranking](#search-ranking). |
 | `get_symbol` | Fetch a symbol by `{lib, name}` with its parent's body merged in |
 | `list_libraries` | Enumerate the ~220 libraries in the artifact |
 | `find_compatible` | Pin-count and footprint-pattern filter (`{pins, fp_pattern, query?, limit?}`) |
 | `part_offer_query` | Build a distributor-search procurement hint for a catalog symbol (`{symbol_id?, lib?, name?, value?, package?, market?}`); does not return live pricing. See [`docs/BOM_OFFERS.md`](docs/BOM_OFFERS.md). |
-| `resolve_by_mpn` | Resolve an exact manufacturer + MPN + package identity to its currently published generated symbol. |
-| `get_symbol_provenance` | Fetch the DS-ViRe evidence and pipeline provenance for a generated symbol or exact revision. |
+| `resolve_by_mpn` | Resolve an exact manufacturer + MPN + package identity to its currently published generated symbol, or `{"status":"not_found"}`. |
+| `get_symbol_provenance` | Fetch the DS-ViRe evidence and pipeline provenance for a generated symbol (`{lib, name}`) or an exact revision (`{revision_id}`), plus `withdrawn` and `superseded_by`. |
+
+### Search ranking
+
+`search_symbols` and `GET /v1/search` run the official FTS5 query and, when a
+generated catalog is configured, tokito-api's generated search at the same
+time. The generated query is reduced to plain terms first (letters, digits and
+`_`; everything else separates terms). BM25 and Postgres ranks are not
+comparable, so the two lists are merged by reciprocal rank fusion (k = 60): a
+row at rank `r` scores `1 / (60 + r)`. Rows dedupe on `(lib, name)` and are cut
+to `limit`. Each item's `score` is the negated fused value, so lower is still
+better, and it is comparable only within one response. Generated rows carry
+`"source": "generated"`. A `lib` filter reaches the generated catalog only when
+it names a `generated:` library.
+
+If the generated search fails or takes longer than 2 s, the official rows come
+back with `"degraded": ["generated_unavailable"]`. The field is omitted when
+nothing is degraded.
+
+### Generated lookups
+
+`get_symbol` on a `generated:` library, `resolve_by_mpn` and
+`get_symbol_provenance` (and their REST twins) ask tokito-api which revision is
+current, then fetch its body. Each body is checked against its content hash and
+cached in memory by revision id (bounded, no expiry: a revision id always names
+the same bytes). Which revision is current is never cached, and provenance is
+always fetched, so a withdrawal shows at once.
+
+If tokito-api cannot be reached or answers with an error, these calls fail:
+JSON-RPC `-32603` with message `generated catalog unavailable` and
+`data.code = "generated_unavailable"` on MCP, and `503`
+`{"error":{"code":"generated_unavailable",...}}` on REST. They never answer
+`not_found` for an outage. Without a configured API there is no generated
+catalog: search returns official rows only and generated lookups answer
+`not_found`.
 
 Example client config (Claude Desktop or any MCP client supporting streamable HTTP):
 
@@ -110,15 +145,15 @@ All under `/v1`, all JSON:
 | Endpoint | Returns |
 |----------|---------|
 | `GET /v1/health` | `ok` |
-| `GET /v1/manifest` | `{schema_version, source_commit, symbol_count, lib_count, generated_at}` |
+| `GET /v1/manifest` | `{schema_version, source_commit, generator_version, symbol_count, lib_count, generated_at, generated}`. `generated` is `{configured, api_reachable, last_ok_at, degraded_total}`: whether the API is configured, the outcome of the most recent API call (`null` before the first), the time of the last successful call, and how many requests have been degraded or failed by the API since start. |
 | `GET /v1/libraries` | `[{lib, symbol_count}, …]` |
 | `GET /v1/libraries/:lib/symbols?limit&offset` | Paginated symbol list |
-| `GET /v1/search?q=&limit=` | FTS5 search (`bad_request` on empty query) |
-| `GET /v1/symbols/:lib/:name` | Full symbol with extends resolved (404 if missing) |
+| `GET /v1/search?q=&limit=&lib=` | Merged search, as `search_symbols` (`bad_request` on empty query) |
+| `GET /v1/symbols/:lib/:name` | Full symbol with extends resolved (404 if missing; 503 `generated_unavailable` for a `generated:` library while tokito-api is down) |
 | `GET /v1/compatible?pins=&fp_pattern=&query=&limit=` | Pin+footprint filter (`bad_request` if no filter) |
 | `GET /v1/part-offer-query?symbol_id=&value=&package=&market=` | Distributor-search procurement hint for a catalog symbol; use `lib=&name=` instead of `symbol_id=` if preferred. See [`docs/BOM_OFFERS.md`](docs/BOM_OFFERS.md). |
-| `GET /v1/generated/resolve?manufacturer=&mpn=&package=` | Exact generated-symbol identity resolve. |
-| `GET /v1/generated/provenance?lib=&name=` | Provenance for a published generated symbol. |
+| `GET /v1/generated/resolve?manufacturer=&mpn=&package=` | Exact generated-symbol identity resolve, as `resolve_by_mpn`. |
+| `GET /v1/generated/:lib/:name/provenance` | Provenance of the current revision of a generated symbol, as `get_symbol_provenance`. |
 
 Errors are typed: `{"error": {"code": "bad_request" | "not_found" | ..., "message": "..."}}`.
 
@@ -129,9 +164,10 @@ Errors are typed: `{"error": {"code": "bad_request" | "not_found" | ..., "messag
 | Flag | Env | Default | Purpose |
 |------|-----|---------|---------|
 | `--db` | `TOKITO_MCP_DB` | _(required)_ | Path to `symbols.sqlite` |
-| `--generated-db` | `TOKITO_MCP_GENERATED_DB` | _(none)_ | Optional live generated-symbol SQLite catalog, opened read-only. Exact generated resolve, provenance, generated-library lookup, and search route here without an MCP restart. |
+| `--generated-control-plane-url` | `TOKITO_MCP_GENERATED_CONTROL_PLANE_URL` | _(none)_ | tokito-api origin serving the generated-symbol read routes, e.g. `http://ai:8080`. Set together with the token file. Without both there is no generated catalog: search returns official rows only and generated lookups answer `not_found`. |
+| `--generated-control-plane-token-file` | `TOKITO_MCP_GENERATED_CONTROL_PLANE_TOKEN_FILE` | _(none)_ | File holding tokito-api's read-only catalog token, sent as `Authorization: Bearer`. Required with the URL; startup fails if only one is set or the file cannot be read. |
 | `--addr` | `TOKITO_MCP_ADDR` | `127.0.0.1:8090` | Bind address |
-| `--cache` | `TOKITO_MCP_CACHE` | `2048` | Per-process resolved-symbol cache capacity |
+| `--cache` | `TOKITO_MCP_CACHE` | `2048` | Per-process capacity of the resolved-symbol cache and of the generated-revision body cache |
 | `--allowed-hosts` | `TOKITO_MCP_ALLOWED_HOSTS` | _(loopback only)_ | Comma-separated `Host` authorities allowed on `/mcp` (DNS-rebinding guard). Public deployments set their real host(s), e.g. `mcp.tokito.dev,mcp.tokito.dev:9443`. Empty keeps the safe loopback default. |
 | `--allowed-origins` | `TOKITO_MCP_ALLOWED_ORIGINS` | _(none)_ | Comma-separated browser origins for REST CORS **and** MCP `Origin` validation, e.g. `https://app.tokito.dev`. Empty disables both. |
 | `--max-sessions` | `TOKITO_MCP_MAX_SESSIONS` | `256` | Max concurrent MCP sessions; `initialize` past this is rejected so a session loop can't grow the session map / task count unbounded. |
@@ -162,21 +198,23 @@ Pull requests and pushes to `main` run (`.github/workflows/ci.yml`):
 | `package + advertised version` | Workspace version matches README/Docker tag via `scripts/check-version.py` |
 | `cargo fmt` | Rust formatting |
 | `cargo clippy` | Lint clean (`RUSTFLAGS=-D warnings`) |
-| `cargo test` | Unit + integration tests (including generated-symbol REST/MCP and offline-sync tests) |
+| `cargo test` | Unit + integration tests (including the generated-symbol tests against a stub tokito-api serving `crates/server/tests/fixtures/generated-chain.golden.json`) |
 | `Docker health + MCP smoke` | Build image, wait for health, run `scripts/protocol-smoke.sh` (initialize, full tools/list, procurement call, generated-symbol sentinel calls) |
 
 Release tags additionally publish the container image (`.github/workflows/release.yml`).
 
+The golden file the generated-symbol tests serve must stay a byte-identical
+copy of tokito-api's `crates/catalog-ingestion/tests/golden/generated-chain.golden.json`.
+`scripts/check-generated-golden.sh <path-to-tokito-api-checkout>` diffs the two
+and exits non-zero on any difference.
+
 ## Artifact format
 
 `symbols.sqlite` is the immutable official catalog baked into the hosted
-server image. Production fetches authenticated immutable generated revisions
-from the Tokito Cloud control plane, verifies their identities and content
-hashes, builds a complete SQLite serving pack, and atomically promotes it while
-retaining the last-known-good pack on failure. MCP never mounts the writer
-database or receives writer credentials. A direct read-only `generated.sqlite`
-input remains only for local migration compatibility. Tokito Desktop consumes
-catalogs through the hosted MCP and does not open either artifact directly.
+server image. It holds no generated symbols: those are read from tokito-api on
+demand (see [Generated lookups](#generated-lookups)). MCP never touches the
+ingestion database or holds writer credentials. Tokito Desktop consumes the
+catalog through the hosted MCP and does not open the artifact directly.
 Schema lives in
 [`crates/symbols/src/schema.sql`](crates/symbols/src/schema.sql). Symbol bodies
 (pins, graphics, fp_filters) are stored as compact
@@ -192,8 +230,9 @@ Alongside `symbols.sqlite`, `pack` writes:
 
 - The resolver caches fully-resolved (extends-merged) symbols in a bounded `moka` cache. Moka uses TinyLFU-style admission/eviction rather than strict LRU; the default `--cache 2048` covers the working set for typical agent workloads.
 - FTS5 search is single-digit ms on the bundled artifact; `find_compatible` filters scale linearly in matches but cap at `limit`.
-- The server is single-process with independent handles for the official and
-  optional generated serving catalogs. Production is exposed only through the
+- The server is single-process with one read-only handle on the official
+  catalog. Generated search adds at most 2 s, and a generated lookup at most
+  4 s, of tokito-api time to a request. Production is exposed only through the
   configured Cloudflare edge at `mcp.tokito.dev`.
 
 ## Source data
