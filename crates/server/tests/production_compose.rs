@@ -270,6 +270,21 @@ fn both_services_join_the_external_edge_network() {
     assert_eq!(networks, ["  tokito-edge:", "    external: true"]);
 }
 
+/// The deploy's compose guard (tokito-infra `tokito-compose-guard`) refuses a
+/// service without `no-new-privileges:true`.
+#[test]
+fn both_services_set_no_new_privileges() {
+    let code = code(&manifest());
+    for name in ["tokito-mcp", "cloudflared"] {
+        let body = service(&code, name);
+        let at = body
+            .iter()
+            .position(|line| line == "    security_opt:")
+            .unwrap_or_else(|| panic!("{name} has no security_opt"));
+        assert_eq!(body[at + 1], "      - no-new-privileges:true", "{name}");
+    }
+}
+
 /// `service_healthy` needs a healthcheck: the image must define one on the
 /// port the server binds.
 #[test]
