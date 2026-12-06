@@ -23,7 +23,7 @@ On the VPS, keep the deployment in `/opt/tokito-mcp`:
 Copy `deploy/production/compose.yml` and `.env.example`, then set:
 
 - `TOKITO_MCP_IMAGE`: an exact release tag such as
-  `ghcr.io/tokitoai/tokito-mcp:v0.1.11`. Do not deploy `latest`.
+  `ghcr.io/tokitoai/tokito-mcp:v0.2.0`. Do not deploy `latest`.
 - `TOKITO_MCP_ALLOWED_HOSTS`: the public Host values the server accepts, such
   as `mcp.tokito.dev`.
 - `CLOUDFLARED_IMAGE`: the operator-approved cloudflared version **and digest**,
@@ -123,7 +123,7 @@ From a machine outside the VPS/network, verify DNS, edge TLS, REST health, MCP
 initialization, the advertised server version, and the tool catalog:
 
 ```bash
-TOKITO_MCP_EXPECTED_VERSION=0.1.11 \
+TOKITO_MCP_EXPECTED_VERSION=0.2.0 \
   bash scripts/protocol-smoke.sh https://mcp.tokito.dev/mcp
 ```
 
@@ -164,7 +164,7 @@ Keep the previous release tag and digest in the deployment log. To roll back:
 The official catalog is baked into each image and the server is read-only.
 Rolling back the image does not touch the generated catalog in tokito-api.
 
-Rolling back from 0.1.11 or later to a 0.1.x release also needs the 0.1.x
+Rolling back from 0.2.0 or later to a 0.1.x release also needs the 0.1.x
 generated overlay: those releases refuse to start with the control-plane URL
 set unless `TOKITO_MCP_GENERATED_SOURCE_DB`, `TOKITO_MCP_GENERATED_PACK_DB` and
 a writable pack directory are configured too. Restore that release's
