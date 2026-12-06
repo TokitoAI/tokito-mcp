@@ -270,6 +270,22 @@ fn both_services_join_the_external_edge_network() {
     assert_eq!(networks, ["  tokito-edge:", "    external: true"]);
 }
 
+/// The deploy's compose guard (tokito-infra `tokito-compose-guard`) requires
+/// `cap_drop: [ALL]` on both services: without it the container keeps NET_RAW
+/// and could spoof traffic on tokito-edge.
+#[test]
+fn both_services_drop_all_capabilities() {
+    let code = code(&manifest());
+    for name in ["tokito-mcp", "cloudflared"] {
+        let body = service(&code, name);
+        let at = body
+            .iter()
+            .position(|line| line == "    cap_drop:")
+            .unwrap_or_else(|| panic!("{name} has no cap_drop"));
+        assert_eq!(body[at + 1], "      - ALL", "{name}");
+    }
+}
+
 /// The deploy's compose guard (tokito-infra `tokito-compose-guard`) refuses a
 /// service without `no-new-privileges:true`.
 #[test]
