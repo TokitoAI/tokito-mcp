@@ -22,7 +22,7 @@ steps:
   - label: ":rust: ci"
     command: .buildkite/steps/ci.sh
 
-  - label: ":whale: compose overlay"
+  - label: ":whale: production compose"
     command: .buildkite/steps/validate-compose.sh
 
   # Not ported yet: the "Docker health + MCP smoke" job. It downloads the

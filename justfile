@@ -60,10 +60,16 @@ check:
 
 # ------------------------------------------------------------ deploy gates
 
-# Production control-plane overlay parses.
+# Production compose parses. The env files live under /run on the host, so
+# this validates a temporary copy pointed at empty files; nothing under /run is
+# read or created. The same check also runs inside the Rust test suite.
 validate-compose:
-    docker compose \
-        --env-file deploy/production/.env.example \
-        -f deploy/production/compose.yml \
-        -f deploy/production/compose.generated.yml \
-        config --quiet
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dir="$(mktemp -d)"
+    trap 'rm -rf "$dir"' EXIT
+    : > "$dir/mcp.env"
+    : > "$dir/mcp-tunnel.env"
+    sed "s#/run/tokito/env#$dir#" deploy/production/compose.yml > "$dir/compose.yml"
+    TOKITO_MCP_IMAGE=ghcr.io/tokitoai/tokito-mcp:v0.0.0@sha256:0000000000000000000000000000000000000000000000000000000000000000 \
+        docker compose -f "$dir/compose.yml" config --quiet

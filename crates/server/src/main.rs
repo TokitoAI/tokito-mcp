@@ -10,6 +10,25 @@ use tokito_mcp_server::{
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
+/// The control-plane bearer token. `Args` derives `Debug`, so the value lives
+/// in a type whose `Debug` never shows it.
+#[derive(Clone)]
+struct Secret(String);
+
+impl std::str::FromStr for Secret {
+    type Err = std::convert::Infallible;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(Self(value.to_owned()))
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "tokito-mcp-server", version)]
 struct Args {
@@ -18,13 +37,23 @@ struct Args {
     db: PathBuf,
 
     /// tokito-api origin serving the generated-symbol read routes, e.g.
-    /// `http://ai:8080`. Set together with the token file; without both there
-    /// is no generated catalog.
+    /// `http://ai:8080`. Set together with the token (or token file); without
+    /// both there is no generated catalog.
     #[arg(long, env = "TOKITO_MCP_GENERATED_CONTROL_PLANE_URL")]
     generated_control_plane_url: Option<String>,
 
-    /// File holding tokito-api's read-only catalog token, sent as a bearer.
-    /// Never pass the token itself on the command line.
+    /// tokito-api's read-only catalog token, sent as a bearer. Production
+    /// injects it through the environment at deploy time; prefer that or the
+    /// token file over the command line. Mutually exclusive with the token
+    /// file. Never printed or logged.
+    #[arg(
+        long,
+        env = "TOKITO_MCP_GENERATED_CONTROL_PLANE_TOKEN",
+        hide_env_values = true
+    )]
+    generated_control_plane_token: Option<Secret>,
+
+    /// File holding the same token (kept for rollback compatibility).
     #[arg(long, env = "TOKITO_MCP_GENERATED_CONTROL_PLANE_TOKEN_FILE")]
     generated_control_plane_token_file: Option<PathBuf>,
 
@@ -59,6 +88,33 @@ fn normalize_allowlists(args: &mut Args) {
         .retain(|value| !value.trim().is_empty());
 }
 
+/// The generated API's URL and token, if configured. The token comes from the
+/// environment/flag or from a file, never both; either way
+/// `GeneratedApi::new` trims surrounding whitespace, so a file's trailing
+/// newline and an env value behave the same.
+fn generated_credentials(args: &Args) -> anyhow::Result<Option<(String, String)>> {
+    let token = match (
+        &args.generated_control_plane_token,
+        &args.generated_control_plane_token_file,
+    ) {
+        (Some(_), Some(_)) => anyhow::bail!(
+            "set only one of the generated control-plane token and token file, not both"
+        ),
+        (Some(token), None) => Some(token.0.clone()),
+        (None, Some(path)) => {
+            Some(std::fs::read_to_string(path).context("read generated control-plane token file")?)
+        }
+        (None, None) => None,
+    };
+    match (args.generated_control_plane_url.as_deref(), token) {
+        (Some(url), Some(token)) => Ok(Some((url.to_owned(), token))),
+        (None, None) => Ok(None),
+        _ => anyhow::bail!(
+            "generated control-plane URL and token (or token file) must be configured together"
+        ),
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -73,23 +129,12 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(?args.db, generated_api = args.generated_control_plane_url.is_some(), addr = %args.addr, cache = args.cache, "starting tokito-mcp-server");
 
     let mut state = AppState::open(&args.db, args.cache)?;
-    match (
-        args.generated_control_plane_url.as_deref(),
-        args.generated_control_plane_token_file.as_deref(),
-    ) {
-        (Some(url), Some(token_file)) => {
-            let token = std::fs::read_to_string(token_file)
-                .context("read generated control-plane token file")?;
-            let api = GeneratedApi::new(url, &token, args.cache)
-                .context("configure the generated-symbol API client")?;
-            state = state.with_generated(api);
-        }
-        (None, None) => {
-            tracing::info!("no generated-symbol API configured; serving the official catalog only")
-        }
-        _ => {
-            anyhow::bail!("generated control-plane URL and token file must be configured together")
-        }
+    if let Some((url, token)) = generated_credentials(&args)? {
+        let api = GeneratedApi::new(&url, &token, args.cache)
+            .context("configure the generated-symbol API client")?;
+        state = state.with_generated(api);
+    } else {
+        tracing::info!("no generated-symbol API configured; serving the official catalog only")
     }
     tracing::info!(
         commit = %state.manifest.source_commit,
@@ -154,5 +199,131 @@ mod tests {
         normalize_allowlists(&mut args);
         assert_eq!(args.allowed_hosts, ["mcp.tokito.dev", "api.tokito.dev"]);
         assert_eq!(args.allowed_origins, ["https://app.tokito.dev"]);
+    }
+
+    const FAKE: &str = "fake-token-value-123";
+
+    fn parse(extra: &[&str]) -> Args {
+        let mut argv = vec!["tokito-mcp-server", "--db", "symbols.sqlite"];
+        argv.extend_from_slice(extra);
+        Args::try_parse_from(argv).expect("parse args")
+    }
+
+    fn token_file(contents: &str) -> tempfile::NamedTempFile {
+        let file = tempfile::NamedTempFile::new().expect("temp file");
+        std::fs::write(file.path(), contents).expect("write token file");
+        file
+    }
+
+    #[test]
+    fn token_from_env_value_enables_the_generated_api() {
+        let args = parse(&[
+            "--generated-control-plane-url",
+            "http://ai:8080",
+            "--generated-control-plane-token",
+            FAKE,
+        ]);
+        let (url, token) = generated_credentials(&args).unwrap().unwrap();
+        assert_eq!(url, "http://ai:8080");
+        assert_eq!(token, FAKE);
+    }
+
+    #[test]
+    fn token_file_still_enables_the_generated_api() {
+        let file = token_file(&format!("{FAKE}\n"));
+        let path = file.path().to_str().unwrap();
+        let args = parse(&[
+            "--generated-control-plane-url",
+            "http://ai:8080",
+            "--generated-control-plane-token-file",
+            path,
+        ]);
+        let (_, token) = generated_credentials(&args).unwrap().unwrap();
+        assert!(GeneratedApi::new("http://ai:8080", &token, 1).is_ok());
+    }
+
+    #[test]
+    fn env_and_file_tokens_with_surrounding_whitespace_are_both_accepted() {
+        // GeneratedApi trims the token, so the env path matches the file path.
+        for padded in [format!(" {FAKE}\n"), format!("{FAKE}\r\n")] {
+            let args = parse(&[
+                "--generated-control-plane-url",
+                "http://ai:8080",
+                "--generated-control-plane-token",
+                &padded,
+            ]);
+            let (url, token) = generated_credentials(&args).unwrap().unwrap();
+            assert!(GeneratedApi::new(&url, &token, 1).is_ok());
+        }
+    }
+
+    #[test]
+    fn empty_token_is_refused_by_the_client() {
+        let args = parse(&[
+            "--generated-control-plane-url",
+            "http://ai:8080",
+            "--generated-control-plane-token",
+            "  ",
+        ]);
+        let (url, token) = generated_credentials(&args).unwrap().unwrap();
+        assert!(GeneratedApi::new(&url, &token, 1).is_err());
+    }
+
+    #[test]
+    fn token_and_token_file_together_are_refused() {
+        let file = token_file(FAKE);
+        let args = parse(&[
+            "--generated-control-plane-url",
+            "http://ai:8080",
+            "--generated-control-plane-token",
+            FAKE,
+            "--generated-control-plane-token-file",
+            file.path().to_str().unwrap(),
+        ]);
+        let error = generated_credentials(&args).unwrap_err().to_string();
+        assert!(error.contains("not both"), "{error}");
+        assert!(!error.contains(FAKE));
+    }
+
+    #[test]
+    fn token_without_url_is_refused() {
+        let args = parse(&["--generated-control-plane-token", FAKE]);
+        let error = generated_credentials(&args).unwrap_err().to_string();
+        assert!(error.contains("configured together"), "{error}");
+        assert!(!error.contains(FAKE));
+    }
+
+    #[test]
+    fn token_file_without_url_is_refused() {
+        let file = token_file(FAKE);
+        let args = parse(&[
+            "--generated-control-plane-token-file",
+            file.path().to_str().unwrap(),
+        ]);
+        assert!(generated_credentials(&args).is_err());
+    }
+
+    #[test]
+    fn url_without_token_or_file_is_refused() {
+        let args = parse(&["--generated-control-plane-url", "http://ai:8080"]);
+        assert!(generated_credentials(&args).is_err());
+    }
+
+    #[test]
+    fn nothing_configured_means_no_generated_api() {
+        assert!(generated_credentials(&parse(&[])).unwrap().is_none());
+    }
+
+    #[test]
+    fn debug_output_never_contains_the_token() {
+        let args = parse(&[
+            "--generated-control-plane-url",
+            "http://ai:8080",
+            "--generated-control-plane-token",
+            FAKE,
+        ]);
+        let rendered = format!("{args:?}");
+        assert!(!rendered.contains(FAKE), "{rendered}");
+        assert!(rendered.contains("<redacted>"));
     }
 }

@@ -78,11 +78,6 @@ def check_documented_versions(expected: str) -> None:
     if image not in readme:
         fail(f"README Docker example must advertise {image}")
 
-    env_example = (ROOT / "deploy" / "production" / ".env.example").read_text()
-    image_line = f"TOKITO_MCP_IMAGE={image}"
-    if image_line not in env_example:
-        fail(f"production .env.example must advertise {image_line}")
-
     runbook = (ROOT / "docs" / "deployment.md").read_text()
     if f"TOKITO_MCP_EXPECTED_VERSION={expected}" not in runbook:
         fail(f"deployment smoke example must expect version {expected}")
