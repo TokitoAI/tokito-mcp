@@ -37,6 +37,8 @@ services:
       TOKITO_MCP_GENERATED_CONTROL_PLANE_URL: http://ai:8080
     ports:
       - "127.0.0.1:8090:8090"
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
     networks:
@@ -52,6 +54,8 @@ services:
     depends_on:
       tokito-mcp:
         condition: service_healthy
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
     networks:
