@@ -18,7 +18,6 @@ On the VPS, keep the deployment in `/opt/tokito-mcp`:
   compose.yml
   compose.generated.yml
   .env
-  generated-packs/             # rebuildable cache + last-known-good pack
 ```
 
 Copy `deploy/production/compose.yml` and `.env.example`, then set:
@@ -33,21 +32,25 @@ Copy `deploy/production/compose.yml` and `.env.example`, then set:
   is the only production secret in this stack.
 - `TOKITO_MCP_MAX_SESSIONS` and `RUST_LOG`: optional operational tuning.
 
-When generated catalog delivery is enabled, join the shared private
-`tokito-edge` network and configure the authenticated Tokito Cloud control-plane
-URL plus its dedicated read-only sync-token file. MCP paginates immutable
-revision manifests, verifies each symbol digest, builds a complete SQLite pack,
-and atomically switches only after validation. An unavailable or invalid
-control-plane response retains the last-known-good pack and the official baked
-catalog continues to serve. MCP never mounts the writer database or receives
-writer credentials. Generated commits become visible to resolve, provenance,
-exact symbol lookup, and search without rebuilding the image. Do not expose
-Tokito Cloud's internal control-plane route or DS-ViRe through Cloudflare.
+Generated symbols live only in Tokito Cloud (tokito-api). To serve them, join
+the shared private `tokito-edge` network and give the server tokito-api's URL
+and its dedicated read-only catalog-token file. The server then asks the API on
+each request: search runs the API's generated search alongside the official
+one, and generated lookups ask the API which revision is current and fetch its
+body. There is no local copy, no pack file and no background sync, so a publish
+or a withdrawal shows on the next request. MCP never touches the ingestion
+database or holds writer credentials. Do not expose Tokito Cloud's internal
+routes or DS-ViRe through Cloudflare.
+
+While tokito-api is unreachable, official traffic is unaffected. Searches return
+official rows with `"degraded": ["generated_unavailable"]`, and generated
+lookups fail with `generated_unavailable` (MCP -32603, REST 503) rather than
+`not_found`. `GET /v1/manifest` reports `generated.api_reachable`,
+`generated.last_ok_at` and `generated.degraded_total`.
 
 Enable it by copying `deploy/production/compose.generated.yml`, setting
-`TOKITO_GENERATED_CONTROL_PLANE_URL`, `TOKITO_GENERATED_PACK_DIR`, and
-`TOKITO_CATALOG_SYNC_TOKEN_FILE`, and adding the override to every Compose
-command:
+`TOKITO_GENERATED_CONTROL_PLANE_URL` and `TOKITO_CATALOG_SYNC_TOKEN_FILE`, and
+adding the override to every Compose command:
 
 ```bash
 docker compose -f compose.yml -f compose.generated.yml config --quiet
@@ -159,9 +162,14 @@ Keep the previous release tag and digest in the deployment log. To roll back:
    `TOKITO_MCP_EXPECTED_VERSION=<previous version>`.
 
 The official catalog is baked into each image and the server is read-only.
-Rolling back the image does not mutate the live generated catalog, but the
-operator must confirm its schema is within the rollback version's supported
-range before starting the old server.
+Rolling back the image does not touch the generated catalog in tokito-api.
+
+Rolling back from 0.1.11 or later to a 0.1.x release also needs the 0.1.x
+generated overlay: those releases refuse to start with the control-plane URL
+set unless `TOKITO_MCP_GENERATED_SOURCE_DB`, `TOKITO_MCP_GENERATED_PACK_DB` and
+a writable pack directory are configured too. Restore that release's
+`compose.generated.yml`, or start it without the overlay (official catalog
+only).
 
 ## Session lifecycle contract
 
