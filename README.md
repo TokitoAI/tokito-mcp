@@ -165,7 +165,8 @@ Errors are typed: `{"error": {"code": "bad_request" | "not_found" | ..., "messag
 |------|-----|---------|---------|
 | `--db` | `TOKITO_MCP_DB` | _(required)_ | Path to `symbols.sqlite` |
 | `--generated-control-plane-url` | `TOKITO_MCP_GENERATED_CONTROL_PLANE_URL` | _(none)_ | tokito-api origin serving the generated-symbol read routes, e.g. `http://ai:8080`. Set together with the token file. Without both there is no generated catalog: search returns official rows only and generated lookups answer `not_found`. |
-| `--generated-control-plane-token-file` | `TOKITO_MCP_GENERATED_CONTROL_PLANE_TOKEN_FILE` | _(none)_ | File holding tokito-api's read-only catalog token, sent as `Authorization: Bearer`. Required with the URL; startup fails if only one is set or the file cannot be read. |
+| `--generated-control-plane-token` | `TOKITO_MCP_GENERATED_CONTROL_PLANE_TOKEN` | _(none)_ | tokito-api's read-only catalog token, sent as `Authorization: Bearer`. Surrounding whitespace is trimmed. Never printed or logged (`--help` hides the env value). Production injects it from Infisical at deploy time. |
+| `--generated-control-plane-token-file` | `TOKITO_MCP_GENERATED_CONTROL_PLANE_TOKEN_FILE` | _(none)_ | File holding the same token (kept for rollback compatibility). Set exactly one of the token and the token file together with the URL: startup fails if the URL has neither, if a token or file has no URL, if both are set, or if the file cannot be read. |
 | `--addr` | `TOKITO_MCP_ADDR` | `127.0.0.1:8090` | Bind address |
 | `--cache` | `TOKITO_MCP_CACHE` | `2048` | Per-process capacity of the resolved-symbol cache and of the generated-revision body cache |
 | `--allowed-hosts` | `TOKITO_MCP_ALLOWED_HOSTS` | _(loopback only)_ | Comma-separated `Host` authorities allowed on `/mcp` (DNS-rebinding guard). Public deployments set their real host(s), e.g. `mcp.tokito.dev,mcp.tokito.dev:9443`. Empty keeps the safe loopback default. |
@@ -178,8 +179,10 @@ Errors are typed: `{"error": {"code": "bad_request" | "not_found" | ..., "messag
 
 Tagged releases publish `ghcr.io/tokitoai/tokito-mcp:vX.Y.Z`. Production
 pulls an exact release tag on the VPS and exposes it through Cloudflare Tunnel;
-it never deploys `latest`. The checked-in Compose manifest, required
-configuration/secrets, health checks, external MCP smoke test, and rollback
+it never deploys `latest`. Production settings and secrets live in Infisical
+and are injected at deploy time; the compose file the deploy runs is
+[`deploy/production/compose.yml`](deploy/production/compose.yml) at the release
+tag. The injection layout, health checks, external MCP smoke test, and rollback
 procedure are in [`docs/deployment.md`](docs/deployment.md).
 
 Tracing: `RUST_LOG=tokito_mcp_server=debug,tower_http=debug cargo run ...`.

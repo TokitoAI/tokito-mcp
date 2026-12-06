@@ -3,39 +3,47 @@
 Production is `https://mcp.tokito.dev/mcp`. It runs the released GHCR image on
 the Tokito VPS and is exposed by a token-managed Cloudflare Tunnel. TLS
 terminates at Cloudflare; the server and tunnel share only their private Compose
-network. No host port is required.
+network. Port 8090 is published on host loopback only.
 
-The private infrastructure repository remains the authority for VPS inventory
-and access. `deploy/production/compose.yml` is the public, reproducible service
-definition and contains no credentials.
+The private infrastructure repository (`tokito-infra`) remains the authority
+for VPS inventory, access and the host deploy script.
+`deploy/production/compose.yml` is the public service definition; the deploy
+downloads it from this repository at the release tag, so it is always the file
+that was reviewed with that release. It contains no credentials and no tunable
+setting.
 
-## Required configuration
+## Settings and secrets (deploy-time injection)
 
-On the VPS, keep the deployment in `/opt/tokito-mcp`:
+The containers never talk to Infisical. The root deploy script on the host
+(`sudo tokito-deploy-mcp <release tag>`) fetches the values and writes them
+into root-only env files on tmpfs, runs `docker compose up`, and deletes the
+files again:
 
-```text
-/opt/tokito-mcp/
-  compose.yml
-  compose.generated.yml
-  .env
-```
+| Infisical path (project `tokito-prod`, env `prod`) | Env file | Keys |
+|---|---|---|
+| `/tokito-mcp` | `/run/tokito/env/mcp.env` | `RUST_LOG`, `TOKITO_MCP_CACHE`, `TOKITO_MCP_ALLOWED_HOSTS`, `TOKITO_MCP_ALLOWED_ORIGINS`, `TOKITO_MCP_MAX_SESSIONS`, and the secret `TOKITO_MCP_GENERATED_CONTROL_PLANE_TOKEN` |
+| `/tokito-mcp/cloudflared` | `/run/tokito/env/mcp-tunnel.env` | `TUNNEL_TOKEN` only |
 
-Copy `deploy/production/compose.yml` and `.env.example`, then set:
+Compose reads both files as `format: raw`, so each key becomes an environment
+variable with exactly the name the code reads and `$` in a value is never
+interpolated. `compose.yml` itself sets only the structural
+`TOKITO_MCP_ADDR` and `TOKITO_MCP_GENERATED_CONTROL_PLANE_URL`; the one
+interpolated value is `TOKITO_MCP_IMAGE`, the pinned
+`ghcr.io/tokitoai/tokito-mcp:<tag>@sha256:...` reference (not a secret).
+`crates/server/tests/production_compose.rs` pins this structure.
 
-- `TOKITO_MCP_IMAGE`: an exact release tag such as
-  `ghcr.io/tokitoai/tokito-mcp:v0.2.1`. Do not deploy `latest`.
-- `TOKITO_MCP_ALLOWED_HOSTS`: the public Host values the server accepts, such
-  as `mcp.tokito.dev`.
-- `CLOUDFLARED_IMAGE`: the operator-approved cloudflared version **and digest**,
-  for example `cloudflare/cloudflared:<version>@sha256:<digest>`.
-- `CLOUDFLARE_TUNNEL_TOKEN`: the tunnel token from Cloudflare Zero Trust. This
-  is the only production secret in this stack.
-- `TOKITO_MCP_MAX_SESSIONS` and `RUST_LOG`: optional operational tuning.
+- **Change a setting or the token:** edit it in Infisical, then apply it with
+  `sudo tokito-deploy-mcp <running tag>`. `docker restart` keeps the old
+  values, because the env files exist only while a deploy runs.
+- **Never print** `docker compose config` output or a container's
+  `.Config.Env`: both contain the values.
+- `TOKITO_MCP_ALLOWED_HOSTS` must hold the public Host values the server
+  accepts, such as `mcp.tokito.dev`.
 
-Generated symbols live only in Tokito Cloud (tokito-api). To serve them, join
-the shared private `tokito-edge` network and give the server tokito-api's URL
-and its dedicated read-only catalog-token file. The server then asks the API on
-each request: search runs the API's generated search alongside the official
+Generated symbols live only in Tokito Cloud (tokito-api). The server joins the
+shared external `tokito-edge` network and reaches tokito-api at
+`http://ai:8080` with the read-only catalog token. The server then asks the API
+on each request: search runs the API's generated search alongside the official
 one, and generated lookups ask the API which revision is current and fetch its
 body. There is no local copy, no pack file and no background sync, so a publish
 or a withdrawal shows on the next request. MCP never touches the ingestion
@@ -48,20 +56,10 @@ lookups fail with `generated_unavailable` (MCP -32603, REST 503) rather than
 `not_found`. `GET /v1/manifest` reports `generated.api_reachable`,
 `generated.last_ok_at` and `generated.degraded_total`.
 
-Enable it by copying `deploy/production/compose.generated.yml`, setting
-`TOKITO_GENERATED_CONTROL_PLANE_URL` and `TOKITO_CATALOG_SYNC_TOKEN_FILE`, and
-adding the override to every Compose command:
-
-```bash
-docker compose -f compose.yml -f compose.generated.yml config --quiet
-docker compose -f compose.yml -f compose.generated.yml up -d
-```
-
-Create the external `tokito-edge` network once and keep the token file mode
-`0600`. Set `.env` to mode `0600`; never commit it. The Cloudflare remotely managed
-tunnel must route hostname `mcp.tokito.dev` to `http://server:8090`. The server
-allows that public `Host` through `TOKITO_MCP_ALLOWED_HOSTS`; do not rewrite it
-to `localhost`.
+The Cloudflare remotely managed tunnel must route hostname `mcp.tokito.dev` to
+`http://tokito-mcp:8090` (the compose service name). The server allows that public `Host` through
+`TOKITO_MCP_ALLOWED_HOSTS`; do not rewrite it to `localhost`. Port 8090 is also
+published on host loopback only (`127.0.0.1:8090`).
 
 GHCR images are public, so the VPS needs no registry credential. If package
 visibility changes, use a read-only package token with `docker login ghcr.io`
@@ -69,28 +67,25 @@ and keep it outside this repository.
 
 ## Deploy a release
 
-Run from `/opt/tokito-mcp`:
+Run on the VPS as root, with the release tag to deploy:
 
 ```bash
-set -euo pipefail
-chmod 600 .env
-docker compose config --quiet
-docker compose pull
-docker image inspect "$(awk -F= '/^TOKITO_MCP_IMAGE=/{print $2}' .env)" \
-  --format '{{index .RepoDigests 0}}'
-docker compose up -d --remove-orphans
-docker compose ps
+sudo tokito-deploy-mcp <release tag>
 ```
 
-Record the resolved server digest in the deployment log. Wait until `server`
-is `healthy`; if it is not, stop and inspect:
+The script (owned by `tokito-infra`) uses `deploy/production/compose.yml` at
+that tag, injects the Infisical values as described above, and brings the stack
+up. Record the deployed image digest in the deployment log. Wait until `tokito-mcp` is
+`healthy`; if it is not, stop and inspect (these print no values):
 
 ```bash
-docker compose ps
-docker compose logs --tail=200 server cloudflared
-docker inspect "$(docker compose ps -q server)" \
-  --format '{{json .State.Health}}'
+docker ps --filter name=tokito-mcp
+docker logs --tail=200 <container name>
+docker inspect <container name> --format '{{json .State.Health}}'
 ```
+
+Do not run `docker compose config` or print `.Config.Env`: they contain the
+injected values.
 
 The image healthcheck calls the installed `curl` binary against
 `http://localhost:8090/v1/health`. Cloudflared starts only after this check
@@ -151,24 +146,21 @@ private infrastructure repository remains the authority for edge configuration.
 
 ## Rollback
 
-Keep the previous release tag and digest in the deployment log. To roll back:
+Keep the previous release tag and digest in the deployment log. To roll back,
+run `sudo tokito-deploy-mcp <previous tag>`, wait for `tokito-mcp` to become
+healthy, then run the external protocol smoke test with
+`TOKITO_MCP_EXPECTED_VERSION=<previous version>`.
 
-1. Set `TOKITO_MCP_IMAGE` in `.env` to the previous `vX.Y.Z` tag (or, during an
-   incident, its recorded digest).
-2. Run `docker compose pull server`.
-3. Run `docker compose up -d --no-deps server`.
-4. Wait for `server` to become healthy.
-5. Run the external protocol smoke test with
-   `TOKITO_MCP_EXPECTED_VERSION=<previous version>`.
+The official catalog is baked into each image. Rolling back the image does not
+touch the generated catalog in tokito-api.
 
-The official catalog is baked into each image and the server is read-only.
-Rolling back the image does not touch the generated catalog in tokito-api.
-
-Rolling back from 0.2.0 or later to a 0.1.x release also needs the 0.1.x
-generated overlay: those releases refuse to start with the control-plane URL
-set unless `TOKITO_MCP_GENERATED_SOURCE_DB`, `TOKITO_MCP_GENERATED_PACK_DB` and
-a writable pack directory are configured too. Restore that release's
-`compose.generated.yml`, or start it without the overlay (official catalog
+The server still accepts `TOKITO_MCP_GENERATED_CONTROL_PLANE_TOKEN_FILE`, so a
+release from before the token env var keeps working with a token-file
+configuration; set exactly one of the two. Rolling back from 0.2.0 or later to a
+0.1.x release additionally needs that release's own compose and generated
+overlay: those releases refuse to start with the control-plane URL set unless
+`TOKITO_MCP_GENERATED_SOURCE_DB`, `TOKITO_MCP_GENERATED_PACK_DB` and a writable
+pack directory are configured too (or start without a URL, official catalog
 only).
 
 ## Session lifecycle contract

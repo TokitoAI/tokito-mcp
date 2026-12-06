@@ -1,33 +1,58 @@
+# Production tokito-mcp: the stack the host deploy script runs.
+#
+# Settings and secrets are injected at deploy time (tokito#1369). The root
+# deploy script on the host (`sudo tokito-deploy-mcp <release tag>`, in the
+# tokito-infra repo) downloads THIS file from the repository at the release
+# tag, fetches the values from Infisical, writes them into root-only env files
+# on tmpfs under /run/tokito/env/, runs `docker compose up`, and deletes the
+# env files again. Nothing in this file is a secret or a tunable setting.
+#
+# Infisical project `tokito-prod`, environment `prod`:
+#   /tokito-mcp             -> /run/tokito/env/mcp.env
+#       RUST_LOG, TOKITO_MCP_CACHE, TOKITO_MCP_ALLOWED_HOSTS,
+#       TOKITO_MCP_ALLOWED_ORIGINS, TOKITO_MCP_MAX_SESSIONS (settings) and
+#       TOKITO_MCP_GENERATED_CONTROL_PLANE_TOKEN (secret)
+#   /tokito-mcp/cloudflared -> /run/tokito/env/mcp-tunnel.env
+#       TUNNEL_TOKEN only
+#
+# Both env files are read as `format: raw`, so each key is an environment
+# variable with exactly the name the code reads and `$` in a value is never
+# interpolated. Only TOKITO_MCP_IMAGE is interpolated, and it is not a secret.
+#
+# The env files exist only while a deploy runs. A changed setting applies with
+# `sudo tokito-deploy-mcp <running tag>`; `docker restart` keeps the old
+# values. Never print `docker compose config` output or a container's
+# `.Config.Env`: both contain the values.
+name: tokito-mcp
+
 services:
-  server:
-    image: ${TOKITO_MCP_IMAGE:?set TOKITO_MCP_IMAGE to an immutable GHCR release tag}
+  tokito-mcp:
+    image: ${TOKITO_MCP_IMAGE:?set TOKITO_MCP_IMAGE to the pinned ghcr.io/tokitoai/tokito-mcp:<tag>@sha256 ref}
     restart: unless-stopped
+    env_file:
+      - path: /run/tokito/env/mcp.env
+        format: raw
     environment:
       TOKITO_MCP_ADDR: 0.0.0.0:8090
-      TOKITO_MCP_ALLOWED_HOSTS: ${TOKITO_MCP_ALLOWED_HOSTS:?set TOKITO_MCP_ALLOWED_HOSTS}
-      TOKITO_MCP_MAX_SESSIONS: ${TOKITO_MCP_MAX_SESSIONS:-256}
-      RUST_LOG: ${RUST_LOG:-tokito_mcp_server=info,tower_http=info}
-    expose:
-      - "8090"
-    read_only: true
-    tmpfs:
-      - /tmp:size=16m,noexec,nosuid
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
+      TOKITO_MCP_GENERATED_CONTROL_PLANE_URL: http://ai:8080
+    ports:
+      - "127.0.0.1:8090:8090"
+    networks:
+      - tokito-edge
 
   cloudflared:
-    image: ${CLOUDFLARED_IMAGE:?set CLOUDFLARED_IMAGE to an approved version and digest}
+    image: cloudflare/cloudflared:2026.10.5@sha256:1b1d34d0a9c0bfca9de72db8460d328db3f19edd2b96169114e3e893a97bbe53
     restart: unless-stopped
     command: tunnel --no-autoupdate run
-    environment:
-      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?set CLOUDFLARE_TUNNEL_TOKEN}
+    env_file:
+      - path: /run/tokito/env/mcp-tunnel.env
+        format: raw
     depends_on:
-      server:
+      tokito-mcp:
         condition: service_healthy
-    read_only: true
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
+    networks:
+      - tokito-edge
+
+networks:
+  tokito-edge:
+    external: true
