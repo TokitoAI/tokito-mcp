@@ -34,8 +34,8 @@ never accepts writes.
 ### Docker
 
 ```bash
-docker pull ghcr.io/tokitoai/tokito-mcp:v0.2.0
-docker run -p 8090:8090 ghcr.io/tokitoai/tokito-mcp:v0.2.0
+docker pull ghcr.io/tokitoai/tokito-mcp:v0.2.1
+docker run -p 8090:8090 ghcr.io/tokitoai/tokito-mcp:v0.2.1
 curl http://localhost:8090/v1/health
 ```
 
@@ -81,7 +81,7 @@ Seven tools:
 | `find_compatible` | Pin-count and footprint-pattern filter (`{pins, fp_pattern, query?, limit?}`) |
 | `part_offer_query` | Build a distributor-search procurement hint for a catalog symbol (`{symbol_id?, lib?, name?, value?, package?, market?}`); does not return live pricing. See [`docs/BOM_OFFERS.md`](docs/BOM_OFFERS.md). |
 | `resolve_by_mpn` | Resolve an exact manufacturer + MPN + package identity to its currently published generated symbol, or `{"status":"not_found"}`. |
-| `get_symbol_provenance` | Fetch the DS-ViRe evidence and pipeline provenance for a generated symbol (`{lib, name}`) or an exact revision (`{revision_id}`), plus `withdrawn` and `superseded_by`. |
+| `get_symbol_provenance` | Fetch the DS-ViRe evidence and pipeline provenance for a generated symbol (`{lib, name}`) or an exact revision (`{revision_id}`), plus `withdrawn` (null or `{at}`) and `superseded_by`. Only an allowlist of the stored record is served: no model ids, and not who withdrew a revision or why. |
 
 ### Search ranking
 
