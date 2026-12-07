@@ -360,9 +360,9 @@ impl Tokito {
 
     #[tool(
         description = "Fetch the DS-ViRe provenance record for a generated symbol — \
-                       datasheet identity, evidence region ids, extractor + compiler \
-                       + retrieval versions, publication status, and content hash, \
-                       plus `withdrawn` (null, or who withdrew it, when and why) and \
+                       datasheet identity, evidence region ids, extractor, compiler \
+                       and layout-policy versions, publication status, and content hash, \
+                       plus `withdrawn` (null, or `{at}`: when it was withdrawn) and \
                        `superseded_by` (null, or the revision that replaced it). By \
                        `revision_id` any revision is returned, withdrawn ones included; \
                        by `lib` + `name` the current one. Returns \

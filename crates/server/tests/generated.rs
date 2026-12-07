@@ -775,9 +775,15 @@ async fn provenance_by_revision_id_shows_withdrawal() {
         .payload("get_symbol_provenance", json!({"revision_id": id}))
         .await;
     assert_eq!(v["revision_id"], id);
-    assert!(v["withdrawn"]["actor"].is_string(), "{v}");
-    assert!(v["withdrawn"]["at"].is_string(), "{v}");
-    assert!(v["withdrawn"]["reason"].is_string(), "{v}");
+    let withdrawal = golden()[1]
+        .iter()
+        .find(|e| e.path == format!("/v1/generated/{id}"))
+        .expect("golden phase 2 serves the revision")
+        .body["withdrawn"]
+        .clone();
+    assert!(withdrawal["actor"].is_string() && withdrawal["reason"].is_string());
+    // Only when, never who or why.
+    assert_eq!(v["withdrawn"], json!({"at": withdrawal["at"]}), "{v}");
     assert_eq!(
         stub.hits(&format!("/v1/generated/{id}")),
         2,
@@ -797,6 +803,92 @@ async fn provenance_by_symbol_follows_the_current_revision() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["revision_id"], a["revision_id"]);
     assert!(v["withdrawn"].is_null());
+}
+
+/// `revision_a()` as the API might serve it with keys the public faces must
+/// not pass through: the model ids it has today, a key it might add later,
+/// and a full withdrawal record.
+fn revision_a_with_private_keys() -> Value {
+    let mut a = revision_a();
+    let pipeline = &a["provenance"]["pipeline"];
+    assert!(
+        pipeline["extractor_model"].is_string(),
+        "golden has model ids"
+    );
+    assert!(pipeline["dsvire_model_ids"].is_array());
+    assert!(pipeline["dsvire_index_version"].is_string());
+    a["provenance"]["added_later"] = json!("not public");
+    a["provenance"]["pipeline"]["added_later"] = json!("not public");
+    a["provenance"]["evidence"]["added_later"] = json!("not public");
+    a["withdrawn"] = json!({
+        "actor": "0a0a0a0a-0a0a-4a0a-8a0a-0a0a0a0a0a0a",
+        "at": "2026-12-01T09:01:00Z",
+        "reason": "an admin's free text",
+        "added_later": "not public",
+    });
+    a
+}
+
+#[tokio::test]
+async fn public_provenance_is_the_allowlist_on_both_faces() {
+    let stub = Stub::start().await;
+    let a = revision_a_with_private_keys();
+    let id = a["revision_id"].as_str().unwrap().to_string();
+    stub.serve(&format!("/v1/generated/{id}"), 200, a.clone());
+    let p = &a["provenance"];
+    let expected = json!({
+        "revision_id": p["revision_id"],
+        "part_id": p["part_id"],
+        "library_id": p["library_id"],
+        "evidence": {
+            "datasheet_id": p["evidence"]["datasheet_id"],
+            "content_sha256": p["evidence"]["content_sha256"],
+            "region_ids": p["evidence"]["region_ids"],
+        },
+        "pipeline": {
+            "extractor_version": p["pipeline"]["extractor_version"],
+            "compiler_version": p["pipeline"]["compiler_version"],
+            "layout_policy_version": p["pipeline"]["layout_policy_version"],
+        },
+        "status": p["status"],
+        "published_at": p["published_at"],
+        "content_hash": p["content_hash"],
+        "withdrawn": {"at": "2026-12-01T09:01:00Z"},
+        "superseded_by": null,
+    });
+
+    let state = stub.app_state();
+    let mcp = Mcp::open(&state).await;
+    let by_id = mcp
+        .payload("get_symbol_provenance", json!({"revision_id": id}))
+        .await;
+    assert_eq!(by_id, expected, "MCP by revision_id");
+    let by_symbol = mcp
+        .payload("get_symbol_provenance", json!({"lib": LIB, "name": MPN}))
+        .await;
+    assert_eq!(by_symbol, expected, "MCP by lib and name");
+    let (status, rest_body) = rest(&state, &format!("/v1/generated/{LIB}/{MPN}/provenance")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rest_body, expected, "REST");
+}
+
+#[tokio::test]
+async fn a_withdrawal_without_at_is_unavailable_on_both_faces() {
+    let stub = Stub::start().await;
+    let mut a = revision_a();
+    let id = a["revision_id"].as_str().unwrap().to_string();
+    a["withdrawn"] = json!({"actor": "0a0a0a0a-0a0a-4a0a-8a0a-0a0a0a0a0a0a", "reason": "r"});
+    stub.serve(&format!("/v1/generated/{id}"), 200, a);
+
+    let state = stub.app_state();
+    let mcp = Mcp::open(&state).await;
+    assert_generated_unavailable(
+        &mcp.call("get_symbol_provenance", json!({"revision_id": id}))
+            .await,
+    );
+    let (status, v) = rest(&state, &format!("/v1/generated/{LIB}/{MPN}/provenance")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["error"]["code"], "generated_unavailable");
 }
 
 // ---------------------------------------------------------------- client, manifest, arguments

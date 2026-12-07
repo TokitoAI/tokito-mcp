@@ -346,20 +346,13 @@ impl GeneratedApi {
         let Some(revision) = self.revision(revision_id).await? else {
             return Ok(None);
         };
-        let Value::Object(mut provenance) = revision.provenance else {
-            return Err(ApiError::Invalid(format!(
-                "revision {revision_id} provenance is not an object"
-            )));
-        };
-        provenance.insert(
-            "withdrawn".into(),
-            revision.withdrawn.unwrap_or(Value::Null),
-        );
-        provenance.insert(
-            "superseded_by".into(),
-            revision.superseded_by.map_or(Value::Null, Value::String),
-        );
-        Ok(Some(Value::Object(provenance)))
+        public_provenance(
+            revision_id,
+            &revision.provenance,
+            revision.withdrawn.as_ref(),
+            revision.superseded_by,
+        )
+        .map(Some)
     }
 
     async fn revision(&self, revision_id: &str) -> Result<Option<Revision>, ApiError> {
@@ -418,6 +411,118 @@ impl GeneratedApi {
             .pop_if_empty()
             .extend(segments);
         url
+    }
+}
+
+/// One allowlisted key of the public provenance record.
+enum Keep {
+    /// Copied when it holds no object: a string, number, bool, null, or an
+    /// array of those.
+    Leaf,
+    /// Rebuilt from its own allowlist when it is an object.
+    Object(&'static [(&'static str, Keep)]),
+}
+
+/// What the public faces serve of tokito-api's stored provenance
+/// (tokito#1370). Everything else is dropped, including any key the API adds
+/// later: the model ids (`pipeline.extractor_model`,
+/// `pipeline.dsvire_model_ids`, `pipeline.dsvire_index_version`) are never
+/// public. tokito-api's authenticated by-id route keeps the full record.
+const PUBLIC_PROVENANCE: &[(&str, Keep)] = &[
+    ("revision_id", Keep::Leaf),
+    (
+        "part_id",
+        Keep::Object(&[
+            ("manufacturer_norm", Keep::Leaf),
+            ("mpn", Keep::Leaf),
+            ("package", Keep::Leaf),
+        ]),
+    ),
+    (
+        "library_id",
+        Keep::Object(&[("lib", Keep::Leaf), ("name", Keep::Leaf)]),
+    ),
+    (
+        "evidence",
+        Keep::Object(&[
+            ("datasheet_id", Keep::Leaf),
+            ("content_sha256", Keep::Leaf),
+            ("region_ids", Keep::Leaf),
+        ]),
+    ),
+    (
+        "pipeline",
+        Keep::Object(&[
+            ("extractor_version", Keep::Leaf),
+            ("compiler_version", Keep::Leaf),
+            ("layout_policy_version", Keep::Leaf),
+        ]),
+    ),
+    ("status", Keep::Leaf),
+    ("published_at", Keep::Leaf),
+    ("content_hash", Keep::Leaf),
+];
+
+/// The public provenance record: the allowlisted part of `provenance`, plus
+/// `withdrawn` (null, or only `{at}`: never who withdrew it or why) and
+/// `superseded_by`. A withdrawal without a string `at` is an error, never
+/// null, so a withdrawn revision cannot look live.
+fn public_provenance(
+    revision_id: &str,
+    provenance: &Value,
+    withdrawn: Option<&Value>,
+    superseded_by: Option<String>,
+) -> Result<Value, ApiError> {
+    let Value::Object(provenance) = provenance else {
+        return Err(ApiError::Invalid(format!(
+            "revision {revision_id} provenance is not an object"
+        )));
+    };
+    let mut public = allowlisted(provenance, PUBLIC_PROVENANCE);
+    let withdrawn = match withdrawn {
+        None | Some(Value::Null) => Value::Null,
+        Some(withdrawal) => match withdrawal.get("at") {
+            Some(Value::String(at)) => serde_json::json!({ "at": at }),
+            _ => {
+                return Err(ApiError::Invalid(format!(
+                    "revision {revision_id} withdrawal has no `at`"
+                )))
+            }
+        },
+    };
+    public.insert("withdrawn".into(), withdrawn);
+    public.insert(
+        "superseded_by".into(),
+        superseded_by.map_or(Value::Null, Value::String),
+    );
+    Ok(Value::Object(public))
+}
+
+fn allowlisted(
+    source: &serde_json::Map<String, Value>,
+    keep: &[(&str, Keep)],
+) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    for (key, rule) in keep {
+        let kept = match (rule, source.get(*key)) {
+            (Keep::Leaf, Some(value)) if holds_no_object(value) => Some(value.clone()),
+            (Keep::Object(inner), Some(Value::Object(value))) => {
+                Some(Value::Object(allowlisted(value, inner)))
+            }
+            _ => None,
+        };
+        if let Some(value) = kept {
+            out.insert((*key).to_string(), value);
+        }
+    }
+    out
+}
+
+fn holds_no_object(value: &Value) -> bool {
+    match value {
+        Value::Object(_) => false,
+        Value::Array(items) => items.iter().all(holds_no_object),
+        _ => true,
     }
 }
 
@@ -542,5 +647,74 @@ mod tests {
     fn new_rejects_a_non_http_url_and_an_empty_token() {
         assert!(GeneratedApi::new("ftp://ai", "t", 1).is_err());
         assert!(GeneratedApi::new("http://ai:8080", "  ", 1).is_err());
+    }
+
+    #[test]
+    fn public_provenance_keeps_only_the_allowlist() {
+        let stored = serde_json::json!({
+            "revision_id": "gen_sha256_ab",
+            "part_id": {"manufacturer_norm": "ti", "mpn": "X1", "package": "SO-8", "added": "p"},
+            "library_id": {"lib": "generated:ti", "name": "X1"},
+            "evidence": {"datasheet_id": "d", "content_sha256": "c", "region_ids": ["r_1"]},
+            "pipeline": {
+                "extractor_version": "tokito-api.symbol-extractor@0.4.1",
+                "compiler_version": "c@1",
+                "layout_policy_version": "l@1",
+                "extractor_model": "model-a",
+                "dsvire_index_version": "index@1",
+                "dsvire_model_ids": ["model-b"],
+            },
+            "status": {"nested": "object where a leaf belongs"},
+            "published_at": "2026-12-01T09:00:00Z",
+            "content_hash": "sha256:ab",
+            "added_later": "secret",
+        });
+        let withdrawal = serde_json::json!({
+            "actor": "0a0a0a0a-0a0a-4a0a-8a0a-0a0a0a0a0a0a",
+            "at": "2026-12-01T09:01:00Z",
+            "reason": "free text",
+        });
+        let public = public_provenance(
+            "gen_sha256_ab",
+            &stored,
+            Some(&withdrawal),
+            Some("gen_sha256_cd".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            public,
+            serde_json::json!({
+                "revision_id": "gen_sha256_ab",
+                "part_id": {"manufacturer_norm": "ti", "mpn": "X1", "package": "SO-8"},
+                "library_id": {"lib": "generated:ti", "name": "X1"},
+                "evidence": {"datasheet_id": "d", "content_sha256": "c", "region_ids": ["r_1"]},
+                "pipeline": {
+                    "extractor_version": "tokito-api.symbol-extractor@0.4.1",
+                    "compiler_version": "c@1",
+                    "layout_policy_version": "l@1",
+                },
+                "published_at": "2026-12-01T09:00:00Z",
+                "content_hash": "sha256:ab",
+                "withdrawn": {"at": "2026-12-01T09:01:00Z"},
+                "superseded_by": "gen_sha256_cd",
+            })
+        );
+    }
+
+    #[test]
+    fn public_provenance_refuses_a_withdrawal_without_at() {
+        let stored = serde_json::json!({"revision_id": "gen_sha256_ab"});
+        for withdrawal in [
+            serde_json::json!({"actor": "a", "reason": "r"}),
+            serde_json::json!({"at": 7}),
+            serde_json::json!("2026-12-01T09:01:00Z"),
+        ] {
+            assert!(matches!(
+                public_provenance("gen_sha256_ab", &stored, Some(&withdrawal), None),
+                Err(ApiError::Invalid(_))
+            ));
+        }
+        let live = public_provenance("gen_sha256_ab", &stored, Some(&Value::Null), None).unwrap();
+        assert!(live["withdrawn"].is_null());
     }
 }
