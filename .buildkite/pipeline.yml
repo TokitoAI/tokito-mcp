@@ -5,8 +5,8 @@
 # else. See tokito-brain topics/ops/ci/buildkite-agents-and-clusters.md.
 #
 # ci.yml ran six jobs, each booting its own GitHub-hosted runner to repeat the
-# same checkout and toolchain install. Here they are steps on one agent sharing
-# one checkout, and the toolchain is already in the image.
+# same checkout and toolchain install. Here they run one after another in one
+# job (ci.sh) sharing one checkout, and the toolchain is already in the image.
 
 env:
   # The pinned CI image, built from tokito-infra/ci/runner/Dockerfile. Its Rust
@@ -19,11 +19,12 @@ agents:
   queue: "${TOKITO_CI_QUEUE:-linux}"
 
 steps:
+  # `just ci`, then the production compose check (validate-compose.sh), in one
+  # job: Buildkite runs only a few jobs at once across the org, and every job
+  # waits for a slot and pays for its own checkout (tokito-infra#126). ci.sh
+  # runs both even when the first fails, and its summary names each failing one.
   - label: ":rust: ci"
     command: .buildkite/steps/ci.sh
-
-  - label: ":whale: production compose"
-    command: .buildkite/steps/validate-compose.sh
 
   # Not ported yet: the "Docker health + MCP smoke" job. It downloads the
   # released symbols.sqlite, builds the runtime image, asserts that catalog
