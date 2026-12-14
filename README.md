@@ -34,8 +34,8 @@ never accepts writes.
 ### Docker
 
 ```bash
-docker pull ghcr.io/tokitoai/tokito-mcp:v0.2.2
-docker run -p 8090:8090 ghcr.io/tokitoai/tokito-mcp:v0.2.2
+docker pull ghcr.io/tokitoai/tokito-mcp:v0.2.3
+docker run -p 8090:8090 ghcr.io/tokitoai/tokito-mcp:v0.2.3
 curl http://localhost:8090/v1/health
 ```
 
