@@ -10,8 +10,21 @@ use tokito_symbols::footprints::FootprintId;
 
 const REVISION: &str = "2a697f255a3654e5175e2e9b5d2abdb4ca874015";
 const MAX_BYTES: usize = 8 * 1024 * 1024;
+const MODEL_CONCURRENCY_PERMITS: usize = 8;
+const MODEL_QUEUE_TIMEOUT: Duration = Duration::from_secs(8);
 static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
-static REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+static REQUESTS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MODEL_CONCURRENCY_PERMITS);
+
+async fn acquire_permit(
+    semaphore: &tokio::sync::Semaphore,
+    wait: Duration,
+) -> Result<tokio::sync::SemaphorePermit<'_>, StatusCode> {
+    tokio::time::timeout(wait, semaphore.acquire())
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
 
 fn upstream(library: &str, name: &str) -> Result<reqwest::Url, StatusCode> {
     let stem = name
@@ -36,9 +49,7 @@ pub(super) async fn get_model(
     Path((library, name)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, StatusCode> {
     let url = upstream(&library, &name)?;
-    let _permit = REQUESTS
-        .try_acquire()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let _permit = acquire_permit(&REQUESTS, MODEL_QUEUE_TIMEOUT).await?;
     let client = CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
@@ -110,5 +121,28 @@ mod tests {
         assert_eq!(url.query(), Some(format!("ref={REVISION}").as_str()));
         assert!(upstream("RF_Module", "../bad.step").is_err());
         assert!(upstream("RF_Module", "ESP32-WROOM-32.exe").is_err());
+    }
+
+    #[tokio::test]
+    async fn model_permit_waits_briefly_instead_of_instant_503() {
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let held = sem.clone().acquire_owned().await.unwrap();
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            drop(held);
+        });
+        let acquired = acquire_permit(&sem, Duration::from_millis(250)).await;
+        assert!(acquired.is_ok(), "queued request should wait for a permit");
+        releaser.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_permit_returns_503_when_queue_timeout_expires() {
+        let sem = tokio::sync::Semaphore::new(1);
+        let _held = sem.acquire().await.unwrap();
+        let err = acquire_permit(&sem, Duration::from_millis(20))
+            .await
+            .unwrap_err();
+        assert_eq!(err, StatusCode::SERVICE_UNAVAILABLE);
     }
 }
