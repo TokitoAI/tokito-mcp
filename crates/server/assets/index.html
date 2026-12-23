@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tokito MCP: KiCad symbols for AI agents</title>
+<meta name="description" content="A hosted MCP server that lets an AI agent search schematic symbols and read their real pins. Read-only, with no account or key.">
+<link rel="canonical" href="https://mcp.tokito.dev/">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#070a10" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f3f5f8" media="(prefers-color-scheme: light)">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Tokito">
+<meta property="og:title" content="KiCad symbols your agent can look up">
+<meta property="og:description" content="A hosted MCP server that lets an AI agent search schematic symbols and read their real pins.">
+<meta property="og:url" content="https://mcp.tokito.dev/">
+<meta property="og:image" content="https://mcp.tokito.dev/assets/og.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Tokito MCP, next to the schematic symbol of an op-amp">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" type="image/svg+xml" href="/assets/tokito-mark.svg">
+<link rel="preload" href="/assets/ibm-plex-sans-500.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/assets/site.css">
+<script type="module" src="/assets/app.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="site-header wrap">
+  <a class="brand" href="/"><img src="/assets/tokito-mark.svg" width="24" height="26" alt=""><span>Tokito MCP</span></a>
+  <nav aria-label="On this page">
+    <a href="#connect">Connect</a>
+    <a href="#tools">Tools</a>
+    <a href="#rest">REST</a>
+    <a href="#sources">Sources</a>
+  </nav>
+  <a class="button" href="https://github.com/TokitoAI/tokito-mcp">GitHub</a>
+</header>
+
+<main id="main">
+<section class="hero wrap">
+  <h1>KiCad symbols your agent can look up</h1>
+  <div class="hero-side">
+    <p class="lede">Tokito MCP is a hosted server that lets an AI agent search schematic symbols and read their real pins. It is read-only and needs no account or key.</p>
+    <div class="endpoint">
+      <code id="endpoint">https://mcp.tokito.dev/mcp</code>
+      <button class="button button-primary" type="button" data-copy="endpoint" hidden>Copy URL</button>
+    </div>
+  </div>
+</section>
+
+<section class="bench-section wrap" aria-labelledby="bench-title">
+  <h2 id="bench-title" class="visually-hidden">Search the catalog</h2>
+  <div class="bench" id="bench">
+    <form class="search" id="search" role="search" action="/v1/search" method="get">
+      <label for="q">Search the live catalog</label>
+      <div class="search-row">
+        <input id="q" name="q" type="search" value="LM358" maxlength="80" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+        <button class="button" type="submit">Search</button>
+      </div>
+      <p class="examples" id="examples" hidden>
+        <span>Try</span>
+        <button type="button" data-example>NE555P</button>
+        <button type="button" data-example>USB_C_Receptacle</button>
+        <button type="button" data-example>ESP32-WROOM-32</button>
+        <button type="button" data-example>Conn_01x04</button>
+      </p>
+      <noscript><p class="noscript">Live search needs JavaScript. Without it, this form opens the server's JSON answer.</p></noscript>
+    </form>
+
+    <div class="bench-body">
+      <div class="results-pane">
+        <p class="pane-status" id="search-status" role="status"></p>
+        <p class="warning" id="search-warning" role="status" hidden></p>
+        <ul class="results" id="results" aria-label="Search results"></ul>
+      </div>
+
+      <div class="symbol-pane">
+        <div class="symbol-head" id="symbol-head" hidden>
+          <h3 id="symbol-name"></h3>
+          <p id="symbol-about"></p>
+          <p class="facts" id="symbol-facts"></p>
+        </div>
+        <div class="stage-box">
+          <div class="stage" id="stage" role="region" aria-label="Symbol drawing" tabindex="0">
+            <svg id="drawing" role="img" xmlns="http://www.w3.org/2000/svg"></svg>
+          </div>
+          <div class="stage-note" id="stage-note" role="status" hidden></div>
+          <div class="stage-tools">
+            <div class="units" id="units" role="group" aria-label="Units of this symbol"></div>
+            <button class="unit" id="full-size" type="button" hidden>Show full size</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="pins-pane">
+        <div class="pins" id="pins" role="region" aria-labelledby="pins-title" tabindex="0" hidden>
+          <table>
+            <caption id="pins-title">Pins</caption>
+            <thead class="visually-hidden"><tr><th scope="col">Number</th><th scope="col">Name</th><th scope="col">Type</th></tr></thead>
+            <tbody id="pin-list"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+  <p class="bench-foot"><span id="counts" hidden></span> <span class="request" id="search-request"></span></p>
+</section>
+
+<section class="wrap" id="connect" aria-labelledby="connect-title">
+  <div class="section-head">
+    <h2 id="connect-title">Connect your client</h2>
+    <p>The server speaks MCP over streamable HTTP. Add its URL once, then ask for a part in plain words, such as “Find a dual op-amp in SOIC-8 and list its pins.”</p>
+  </div>
+  <div class="clients">
+    <div class="client">
+      <div><h3>Claude Code</h3><p>Run this in a terminal. It adds the server to all of your projects.</p></div>
+      <div class="code"><pre><code id="claude-code">claude mcp add --transport http --scope user tokito https://mcp.tokito.dev/mcp</code></pre><button class="copy" type="button" data-copy="claude-code" aria-label="Copy the Claude Code command" hidden>Copy</button></div>
+    </div>
+    <div class="client">
+      <div><h3>Claude Desktop</h3><p>Open Settings, then Connectors. Choose Add, then Add custom connector, and paste the URL. If it asks for a sign-in method, choose No sign-in.</p></div>
+      <div class="code"><pre><code id="claude-desktop">https://mcp.tokito.dev/mcp</code></pre><button class="copy" type="button" data-copy="claude-desktop" aria-label="Copy the URL for Claude Desktop" hidden>Copy</button></div>
+    </div>
+    <div class="client">
+      <div><h3>Cursor</h3><p>Add this to <code>~/.cursor/mcp.json</code>, or to <code>.cursor/mcp.json</code> for one project.</p></div>
+      <div class="code"><pre><code id="cursor">{
+  "mcpServers": {
+    "tokito": {
+      "url": "https://mcp.tokito.dev/mcp"
+    }
+  }
+}</code></pre><button class="copy" type="button" data-copy="cursor" aria-label="Copy the Cursor configuration" hidden>Copy</button></div>
+    </div>
+    <div class="client">
+      <div><h3>VS Code</h3><p>Add this to <code>~/.copilot/mcp-config.json</code>. You can also run “MCP: Add Server” from the Command Palette and paste the URL.</p></div>
+      <div class="code"><pre><code id="vs-code">{
+  "mcpServers": {
+    "tokito": {
+      "type": "http",
+      "url": "https://mcp.tokito.dev/mcp",
+      "tools": ["*"]
+    }
+  }
+}</code></pre><button class="copy" type="button" data-copy="vs-code" aria-label="Copy the VS Code configuration" hidden>Copy</button></div>
+    </div>
+    <div class="client">
+      <div><h3>Codex</h3><p>Run this in a terminal, or add the two lines to <code>~/.codex/config.toml</code>.</p></div>
+      <div class="code-stack">
+        <div class="code"><pre><code id="codex">codex mcp add tokito --url https://mcp.tokito.dev/mcp</code></pre><button class="copy" type="button" data-copy="codex" aria-label="Copy the Codex command" hidden>Copy</button></div>
+        <div class="code"><pre><code id="codex-toml">[mcp_servers.tokito]
+url = "https://mcp.tokito.dev/mcp"</code></pre><button class="copy" type="button" data-copy="codex-toml" aria-label="Copy the Codex configuration" hidden>Copy</button></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="wrap" id="tools" aria-labelledby="tools-title">
+  <div class="section-head">
+    <h2 id="tools-title">Seven tools</h2>
+    <p>Your agent picks the tool. Arguments marked with a question mark are optional.</p>
+  </div>
+  <div class="tool-groups">
+    <div class="tool-group">
+      <h3>Find a part</h3>
+      <dl>
+        <dt><code>search_symbols</code></dt>
+        <dd>Ranked search by keyword or part number. <span class="args">query, limit?, lib?</span></dd>
+        <dt><code>find_compatible</code></dt>
+        <dd>Filter by pin count, footprint pattern and keyword. Give at least one of the three. <span class="args">pins?, fp_pattern?, query?, lib?, limit?</span></dd>
+        <dt><code>list_libraries</code></dt>
+        <dd>Every library with its symbol count. <span class="args">no arguments</span></dd>
+      </dl>
+    </div>
+    <div class="tool-group">
+      <h3>Read a symbol</h3>
+      <dl>
+        <dt><code>get_symbol</code></dt>
+        <dd>One full symbol: pin numbers, names, electrical types and the drawing. <span class="args">lib, name</span></dd>
+        <dt><code>resolve_by_mpn</code></dt>
+        <dd>The generated symbol for an exact manufacturer, part number and package. <span class="args">manufacturer, mpn, package</span></dd>
+        <dt><code>get_symbol_provenance</code></dt>
+        <dd>Where a generated symbol came from: its datasheet, evidence and tool versions. <span class="args">revision_id, or lib and name</span></dd>
+      </dl>
+    </div>
+    <div class="tool-group">
+      <h3>Buy a part</h3>
+      <dl>
+        <dt><code>part_offer_query</code></dt>
+        <dd>A search query and distributor sites for a symbol. It does not return prices or stock. <span class="args">symbol_id, or lib and name; value?, package?, market?</span></dd>
+      </dl>
+    </div>
+  </div>
+</section>
+
+<section class="wrap split" id="rest" aria-labelledby="rest-title">
+  <div class="section-head">
+    <h2 id="rest-title">Or use plain HTTP</h2>
+    <p>The same catalog answers <code>GET</code> requests with JSON. The search on this page uses these routes.</p>
+  </div>
+  <div class="examples-list">
+    <div><h3>Search by part number or keyword</h3>
+    <div class="code"><pre><code id="rest-search">curl "https://mcp.tokito.dev/v1/search?q=LM358&amp;limit=5"</code></pre><button class="copy" type="button" data-copy="rest-search" aria-label="Copy the search example" hidden>Copy</button></div></div>
+    <div><h3>Get one symbol by library and name</h3>
+    <div class="code"><pre><code id="rest-symbol">curl "https://mcp.tokito.dev/v1/symbols/Amplifier_Operational/LM358"</code></pre><button class="copy" type="button" data-copy="rest-symbol" aria-label="Copy the symbol example" hidden>Copy</button></div></div>
+    <div><h3>Filter by pins and footprint</h3>
+    <div class="code"><pre><code id="rest-compatible">curl "https://mcp.tokito.dev/v1/compatible?pins=8&amp;fp_pattern=SOIC&amp;query=opamp"</code></pre><button class="copy" type="button" data-copy="rest-compatible" aria-label="Copy the filter example" hidden>Copy</button></div></div>
+    <div><h3>See the catalog version and size</h3>
+    <div class="code"><pre><code id="rest-manifest">curl "https://mcp.tokito.dev/v1/manifest"</code></pre><button class="copy" type="button" data-copy="rest-manifest" aria-label="Copy the manifest example" hidden>Copy</button></div></div>
+    <p>The <a href="https://github.com/TokitoAI/tokito-mcp#rest-face">README</a> lists every route.</p>
+  </div>
+</section>
+
+<section class="wrap split" id="sources" aria-labelledby="sources-title">
+  <div class="section-head">
+    <h2 id="sources-title">Where the parts come from</h2>
+    <p>Tokito runs this service. The KiCad project does not run, sponsor or endorse it.</p>
+  </div>
+  <div class="sources-body">
+    <ul class="sources" id="sources-list">
+      <li class="source">
+        <h3><a href="https://gitlab.com/kicad/libraries/kicad-symbols">KiCad Symbol Libraries</a></h3>
+        <p>Copyright The KiCad Developers and the KiCad library contributors.</p>
+        <p class="source-facts"><span>CC-BY-SA-4.0</span></p>
+      </li>
+    </ul>
+    <p>Tokito converts the KiCad symbols to its own format, so what you get here is a modified copy. It stays under <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC-BY-SA-4.0</a>. If you republish the symbols, credit KiCad and keep that licence.</p>
+    <p>The <a href="https://www.kicad.org/libraries/license/">KiCad Libraries Exception</a> covers the designs you make with them. Those stay yours, with no credit needed.</p>
+    <p>Results marked “Generated by Tokito” are not from KiCad. Tokito makes them from datasheets. Check every symbol against the datasheet before you build a board.</p>
+  </div>
+</section>
+</main>
+
+<footer class="site-footer wrap">
+  <p>The server is open source under the MIT licence. You can <a href="https://github.com/TokitoAI/tokito-mcp">run your own</a>.</p>
+  <nav aria-label="Tokito">
+    <a href="https://tokito.dev/">Tokito</a>
+    <a href="https://ui.tokito.dev/">TokitoUI</a>
+    <a href="https://tokito.dev/privacy/">Privacy</a>
+    <a href="https://tokito.dev/terms/">Terms</a>
+    <a href="/assets/ibm-plex-OFL.txt">Font licence</a>
+  </nav>
+</footer>
+<p class="visually-hidden" id="copy-status" role="status"></p>
+</body>
+</html>
