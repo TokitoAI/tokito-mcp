@@ -38,10 +38,19 @@ pub const BODY_LIMIT_BYTES: usize = 64 * 1024;
 /// without leaving room for a head-of-line attack.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Budget for one MCP tool call. It is shorter than `REQUEST_TIMEOUT` because a
+/// sessionless call sends no response headers until the tool is done: the tool
+/// error has to arrive before the HTTP timeout answers an empty 408.
+const TOOL_CALL_TIMEOUT: Duration = Duration::from_millis(4500);
+
 /// Maximum requests in flight across REST and `/mcp` together. The next one is
 /// answered 503 at once, so a burst never waits without bound. `/v1/health` is
-/// not counted.
+/// not counted, and exact-model requests have a cap of their own.
 pub const MAX_CONCURRENT_REQUESTS: usize = 64;
+
+/// Maximum `/v1/footprint-models` requests in flight. They wait on an upstream
+/// fetch, so a stalled upstream must fill this cap and not the one above.
+pub const MAX_CONCURRENT_MODEL_REQUESTS: usize = 64;
 
 /// Maximum `/mcp` request bodies being read at once. They are read before a
 /// request slot is taken, so slow uploads cannot fill the cap above.
@@ -125,6 +134,7 @@ pub fn build_app_with_config(state: AppState, cfg: ServerConfig) -> Router {
 fn guard(routes: Router, allowed_origins: &[String]) -> Router {
     let gates = Gates {
         slots: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+        models: Arc::new(Semaphore::new(MAX_CONCURRENT_MODEL_REQUESTS)),
         reads: Arc::new(Semaphore::new(MAX_CONCURRENT_BODY_READS)),
     };
     // The last layer is the outermost.
@@ -147,10 +157,11 @@ fn is_mcp(path: &str) -> bool {
 #[derive(Clone)]
 struct Gates {
     slots: Arc<Semaphore>,
+    models: Arc<Semaphore>,
     reads: Arc<Semaphore>,
 }
 
-/// One of the `MAX_CONCURRENT_REQUESTS` slots, freed when the last copy drops.
+/// A place under one of the request caps, freed when the last copy drops.
 /// It rides in the request's extensions so that an MCP tool call, which runs
 /// after its response headers are sent, can keep it.
 #[derive(Clone)]
@@ -158,7 +169,7 @@ pub(crate) struct Slot {
     _permit: Arc<OwnedSemaphorePermit>,
 }
 
-/// Take one of the process-wide request slots, or answer 503.
+/// Take a process-wide request slot, or answer 503.
 async fn limit(State(gates): State<Gates>, mut request: Request, next: Next) -> Response {
     // Docker's health check must answer however busy the server is.
     if request.uri().path() == "/v1/health" {
@@ -170,7 +181,12 @@ async fn limit(State(gates): State<Gates>, mut request: Request, next: Next) -> 
             Err(refused) => return refused,
         };
     }
-    let Ok(slot) = gates.slots.try_acquire_owned() else {
+    let cap = if request.uri().path().starts_with("/v1/footprint-models/") {
+        gates.models
+    } else {
+        gates.slots
+    };
+    let Ok(slot) = cap.try_acquire_owned() else {
         // `/mcp` gets this REST-shaped body too, not a JSON-RPC error: the
         // message is never parsed, and clients go by the HTTP status.
         return AppError::Overloaded.into_response();
@@ -182,7 +198,7 @@ async fn limit(State(gates): State<Gates>, mut request: Request, next: Next) -> 
     let response = next.run(request).await;
     // Freed at response headers, so no response body or event stream holds a
     // slot. rmcp keeps a copy with the message until its handler ends: briefly,
-    // except for a tool call, which `REQUEST_TIMEOUT` bounds.
+    // except for a tool call, which `TOOL_CALL_TIMEOUT` bounds.
     drop(slot);
     response
 }
@@ -264,5 +280,41 @@ mod tests {
             panic!("a route got past the cap");
         };
         assert_eq!(status(refused), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn stalled_model_requests_fill_only_their_own_cap() {
+        let routes = Router::new()
+            .route(
+                "/v1/footprint-models/{lib}/{name}",
+                get(std::future::pending::<()>),
+            )
+            .route("/later", get(std::future::pending::<()>));
+        let app = guard(routes, &[]);
+        let call = |path: &str| {
+            let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+            Box::pin(app.clone().oneshot(request))
+        };
+        let model = "/v1/footprint-models/Device/R.step";
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_MODEL_REQUESTS {
+            let mut call = call(model);
+            assert!(futures::poll!(&mut call).is_pending());
+            held.push(call);
+        }
+        let mut next = call(model);
+        let std::task::Poll::Ready(Ok(refused)) = futures::poll!(&mut next) else {
+            panic!("a model request got past its cap");
+        };
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refused.headers()[header::RETRY_AFTER], "1");
+
+        // Every shared slot is still free.
+        for _ in 0..MAX_CONCURRENT_REQUESTS {
+            let mut call = call("/later");
+            assert!(futures::poll!(&mut call).is_pending());
+            held.push(call);
+        }
     }
 }
