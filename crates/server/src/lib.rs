@@ -15,7 +15,8 @@ pub mod state;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Request, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{FromRequest, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -23,7 +24,7 @@ use axum::Router;
 use error::AppError;
 use state::AppState;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tower::ServiceBuilder;
+use tower::{Layer, ServiceBuilder, ServiceExt};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
@@ -41,6 +42,10 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// answered 503 at once, so a burst never waits without bound. `/v1/health` is
 /// not counted.
 pub const MAX_CONCURRENT_REQUESTS: usize = 64;
+
+/// Maximum `/mcp` request bodies being read at once. They are read before a
+/// request slot is taken, so slow uploads cannot fill the cap above.
+pub const MAX_CONCURRENT_BODY_READS: usize = 256;
 
 /// Default cap on concurrent MCP sessions (see `ServerConfig::max_sessions`).
 pub const DEFAULT_MAX_SESSIONS: usize = 256;
@@ -81,16 +86,10 @@ pub fn build_app(state: AppState) -> Router {
 
 /// Build the fully-assembled router with both REST and MCP faces.
 ///
-/// The concurrency cap and the body limit cover both faces. Exact model
-/// downloads have a separate bounded timeout to accommodate their pinned
-/// upstream fetch. CORS is applied to the REST face only, outside the cap, so a
-/// browser can read a 503; the MCP service does its own `Origin` validation.
+/// Exact model downloads have a separate bounded timeout to accommodate their
+/// pinned upstream fetch.
 pub fn build_app_with_config(state: AppState, cfg: ServerConfig) -> Router {
-    let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
-    // rmcp enforces `BODY_LIMIT_BYTES` itself on `/mcp` (see
-    // `mcp::build_mcp_service`), answering 413 with or without a declared length.
     let mcp_service = ServiceBuilder::new()
-        .layer(middleware::from_fn_with_state(slots.clone(), limit))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             REQUEST_TIMEOUT,
@@ -102,7 +101,7 @@ pub fn build_app_with_config(state: AppState, cfg: ServerConfig) -> Router {
             cfg.max_sessions,
         ));
 
-    let mut rest = rest::routes()
+    let rest = rest::routes()
         .with_state(state)
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
@@ -111,17 +110,44 @@ pub fn build_app_with_config(state: AppState, cfg: ServerConfig) -> Router {
         .merge(rest::model_routes().layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(14),
-        )))
-        .layer(RequestBodyLimitLayer::new(BODY_LIMIT_BYTES))
-        .layer(middleware::from_fn_with_state(slots, limit));
-    if !cfg.allowed_origins.is_empty() {
-        rest = rest.layer(cors_layer(&cfg.allowed_origins));
-    }
+        )));
 
-    Router::new()
+    // Add every route here, inside `guard`.
+    let routes = Router::new()
         .merge(rest)
         .merge(landing::routes())
-        .nest_service("/mcp", mcp_service)
+        .nest_service("/mcp", mcp_service);
+    guard(routes, &cfg.allowed_origins)
+}
+
+/// The body limit, concurrency cap and CORS that every route gets. A route
+/// added to the returned router would have none of them.
+fn guard(routes: Router, allowed_origins: &[String]) -> Router {
+    let gates = Gates {
+        slots: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+        reads: Arc::new(Semaphore::new(MAX_CONCURRENT_BODY_READS)),
+    };
+    // The last layer is the outermost.
+    let router = routes
+        .layer(middleware::from_fn_with_state(gates, limit))
+        .layer(RequestBodyLimitLayer::new(BODY_LIMIT_BYTES));
+    if allowed_origins.is_empty() {
+        return router;
+    }
+    router.layer(middleware::from_fn_with_state(
+        cors_layer(allowed_origins),
+        cors_outside_mcp,
+    ))
+}
+
+fn is_mcp(path: &str) -> bool {
+    path == "/mcp" || path.starts_with("/mcp/")
+}
+
+#[derive(Clone)]
+struct Gates {
+    slots: Arc<Semaphore>,
+    reads: Arc<Semaphore>,
 }
 
 /// One of the `MAX_CONCURRENT_REQUESTS` slots, freed when the last copy drops.
@@ -133,22 +159,59 @@ pub(crate) struct Slot {
 }
 
 /// Take one of the process-wide request slots, or answer 503.
-async fn limit(State(slots): State<Arc<Semaphore>>, mut request: Request, next: Next) -> Response {
+async fn limit(State(gates): State<Gates>, mut request: Request, next: Next) -> Response {
     // Docker's health check must answer however busy the server is.
     if request.uri().path() == "/v1/health" {
         return next.run(request).await;
     }
-    let Ok(slot) = slots.try_acquire_owned() else {
+    if request.method() == Method::POST && is_mcp(request.uri().path()) {
+        request = match read_body(&gates.reads, request).await {
+            Ok(request) => request,
+            Err(refused) => return refused,
+        };
+    }
+    let Ok(slot) = gates.slots.try_acquire_owned() else {
+        // `/mcp` gets this REST-shaped body too, not a JSON-RPC error: the
+        // message is never parsed, and clients go by the HTTP status.
         return AppError::Overloaded.into_response();
     };
-    // Freed at response headers, so no response body or event stream holds a slot; only a running tool call keeps its copy longer.
     let slot = Slot {
         _permit: Arc::new(slot),
     };
     request.extensions_mut().insert(slot.clone());
     let response = next.run(request).await;
+    // Freed at response headers, so no response body or event stream holds a
+    // slot. rmcp keeps a copy with the message until its handler ends: briefly,
+    // except for a tool call, which `REQUEST_TIMEOUT` bounds.
     drop(slot);
     response
+}
+
+/// Receive a whole `/mcp` message, under a deadline, before it takes a slot.
+async fn read_body(reads: &Semaphore, request: Request) -> Result<Request, Response> {
+    let Ok(_read) = reads.try_acquire() else {
+        return Err(AppError::Overloaded.into_response());
+    };
+    let (parts, body) = request.into_parts();
+    let whole = Request::from_parts(parts.clone(), body);
+    match tokio::time::timeout(REQUEST_TIMEOUT, Bytes::from_request(whole, &())).await {
+        Ok(Ok(bytes)) => Ok(Request::from_parts(parts, Body::from(bytes))),
+        // 413 past the body limit.
+        Ok(Err(rejected)) => Err(rejected.into_response()),
+        Err(_) => Err(StatusCode::REQUEST_TIMEOUT.into_response()),
+    }
+}
+
+/// CORS everywhere but `/mcp`, whose service does its own `Origin` validation.
+/// It wraps the cap, so a browser can read a 503.
+async fn cors_outside_mcp(State(cors): State<CorsLayer>, request: Request, next: Next) -> Response {
+    if is_mcp(request.uri().path()) {
+        return next.run(request).await;
+    }
+    match cors.layer(next).oneshot(request).await {
+        Ok(response) => response.into_response(),
+        Err(never) => match never {},
+    }
 }
 
 /// CORS for the REST face. REST is read-only (GET), so we allow only GET and the
@@ -160,4 +223,46 @@ fn cors_layer(origins: &[String]) -> CorsLayer {
         .allow_origin(AllowOrigin::list(list))
         .allow_methods([Method::GET])
         .allow_headers([header::CONTENT_TYPE])
+        .expose_headers([header::RETRY_AFTER])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::get;
+
+    #[tokio::test]
+    async fn guard_covers_whatever_route_it_is_given() {
+        let routes = Router::new().route("/later", get(std::future::pending::<()>));
+        let app = guard(routes, &[]);
+        let call = |path: &str, length: usize| {
+            let request = Request::builder()
+                .uri(path)
+                .header(header::CONTENT_LENGTH, length)
+                .body(Body::empty())
+                .unwrap();
+            let answer = app.clone().oneshot(request);
+            tokio::time::timeout(Duration::from_secs(2), answer)
+        };
+        let status = |response: Result<Result<Response, _>, _>| {
+            response.expect("no answer in time").unwrap().status()
+        };
+
+        assert_eq!(status(call("/nope", 0).await), StatusCode::NOT_FOUND);
+        let too_long = call("/later", BODY_LIMIT_BYTES + 1).await;
+        assert_eq!(status(too_long), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Each takes its slot on the first poll and keeps it until dropped.
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_REQUESTS {
+            let mut call = Box::pin(call("/later", 0));
+            assert!(futures::poll!(&mut call).is_pending());
+            held.push(call);
+        }
+        let mut next = Box::pin(call("/later", 0));
+        let std::task::Poll::Ready(refused) = futures::poll!(&mut next) else {
+            panic!("a route got past the cap");
+        };
+        assert_eq!(status(refused), StatusCode::SERVICE_UNAVAILABLE);
+    }
 }

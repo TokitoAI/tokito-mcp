@@ -440,7 +440,9 @@ impl Tokito {
 #[tool_handler]
 impl ServerHandler for Tokito {
     /// Replaces the macro's `call_tool` to keep the request's slot until the
-    /// tool returns.
+    /// tool returns, and to end every call within `REQUEST_TIMEOUT`. The
+    /// response headers are already sent, so the HTTP timeout cannot. Dropping
+    /// the call interrupts its query.
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
@@ -451,9 +453,18 @@ impl ServerHandler for Tokito {
             .get::<http::request::Parts>()
             .and_then(|parts| parts.extensions.get::<Slot>())
             .cloned();
-        self.tool_router
-            .call(ToolCallContext::new(self, request, context))
+        let call = self
+            .tool_router
+            .call(ToolCallContext::new(self, request, context));
+        tokio::time::timeout(crate::REQUEST_TIMEOUT, call)
             .await
+            .unwrap_or_else(|_| {
+                Err(McpError::new(
+                    ErrorCode::INTERNAL_ERROR,
+                    "tool call timed out".to_string(),
+                    Some(serde_json::json!({ "code": "timeout" })),
+                ))
+            })
     }
 
     fn get_info(&self) -> ServerConfig {

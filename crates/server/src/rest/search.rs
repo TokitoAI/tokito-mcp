@@ -219,30 +219,30 @@ pub async fn list_symbols(
     let (total, items): (u64, Vec<LibSymbol>) = s
         .pool
         .run(move |c| {
-        let total: u64 = c.query_row(
-            "SELECT COUNT(*) FROM symbol s JOIN lib l ON l.id = s.lib_id WHERE l.name = ?1",
-            rusqlite::params![&lib_filter],
-            |r| r.get::<_, i64>(0).map(|n| n as u64),
-        )?;
+            let total: u64 = c.query_row(
+                "SELECT COUNT(*) FROM symbol s JOIN lib l ON l.id = s.lib_id WHERE l.name = ?1",
+                rusqlite::params![&lib_filter],
+                |r| r.get::<_, i64>(0).map(|n| n as u64),
+            )?;
 
-        let mut stmt = c.prepare(
-            "SELECT s.name, s.ref_des, s.description, s.keywords, s.pin_count, s.parent_id IS NOT NULL \
-             FROM symbol s JOIN lib l ON l.id = s.lib_id \
-             WHERE l.name = ?1 ORDER BY s.name LIMIT ?2 OFFSET ?3",
-        )?;
-        let items = stmt
-            .query_map(rusqlite::params![&lib_filter, limit, offset], |r| {
-                Ok(LibSymbol {
-                    name: r.get(0)?,
-                    ref_des: r.get(1)?,
-                    description: r.get(2)?,
-                    keywords: r.get(3)?,
-                    pin_count: r.get::<_, i64>(4)? as u32,
-                    has_parent: r.get(5)?,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok::<_, AppError>((total, items))
+            let mut stmt = c.prepare(
+                "SELECT s.name, s.ref_des, s.description, s.keywords, s.pin_count, s.parent_id IS NOT NULL \
+                 FROM symbol s JOIN lib l ON l.id = s.lib_id \
+                 WHERE l.name = ?1 ORDER BY s.name LIMIT ?2 OFFSET ?3",
+            )?;
+            let items = stmt
+                .query_map(rusqlite::params![&lib_filter, limit, offset], |r| {
+                    Ok(LibSymbol {
+                        name: r.get(0)?,
+                        ref_des: r.get(1)?,
+                        description: r.get(2)?,
+                        keywords: r.get(3)?,
+                        pin_count: r.get::<_, i64>(4)? as u32,
+                        has_parent: r.get(5)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok::<_, AppError>((total, items))
         })
         .await??;
 
