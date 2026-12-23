@@ -130,6 +130,11 @@ if [ "$reuse_published" != 1 ]; then
     "$CI_IMAGE" \
     bash -euo pipefail -c '
       git config --system --add safe.directory /work
+      # The target volume is shared with CI builds of other branches. Hold it and
+      # rebuild our own crates, so only code from this tag can be in the binaries.
+      exec 9>/work/target/.tokito-ci.lock
+      flock 9
+      cargo clean --release --locked -p tokito-symbols -p tokito-mcp-pack -p tokito-mcp-server
       cargo build --release --locked -p tokito-mcp-pack
       cargo build --release --locked -p tokito-mcp-server
       mkdir -p /work/ci-out
