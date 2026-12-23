@@ -205,7 +205,7 @@ Pull requests and pushes to `main` run on Buildkite (`.buildkite/pipeline.yml`):
 | production compose | `deploy/production/compose.yml` parses |
 | Docker health + MCP smoke | Download the latest released catalog, build the image, wait for health, run `scripts/protocol-smoke.sh` (initialize, full tools/list, procurement call, generated-symbol sentinel calls) |
 
-Release tags additionally pack the catalog, publish the container image, and cut the GitHub Release (`.buildkite/release.yml`). An hourly Buildkite schedule with `TASK=public-edge` repeats the credential-free production protocol smoke against `https://mcp.tokito.dev/mcp`.
+Release tags additionally pack the catalog, publish the container image, and cut the GitHub Release (`.buildkite/release.yml`). Only `vMAJOR.MINOR.PATCH` tags publish; a pre-release such as `v1.2.3-rc1` is rejected even though the retired GitHub Actions trigger `v*.*.*` accepted it. An hourly Buildkite schedule (`17 * * * *`, env `TASK=public-edge`) repeats the credential-free production protocol smoke against `https://mcp.tokito.dev/mcp`.
 
 The golden file the generated-symbol tests serve must stay a byte-identical
 copy of tokito-api's `crates/catalog-ingestion/tests/golden/generated-chain.golden.json`.
