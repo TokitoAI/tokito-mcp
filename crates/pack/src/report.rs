@@ -147,6 +147,14 @@ fn write_findings(f: &mut impl Write, findings: &Findings) -> std::io::Result<()
         ("Duplicate ids", &findings.duplicate_ids),
         ("Dangling extends", &findings.dangling_extends),
         ("Symbols without pins", &findings.pinless),
+        (
+            "Left out as copies of official KiCad symbols",
+            &findings.kicad_copies,
+        ),
+        (
+            "Packed without a contradicting alternate drawing",
+            &findings.dropped_alternates,
+        ),
     ] {
         writeln!(f, "{title}: {}", list.len())?;
         for item in list {

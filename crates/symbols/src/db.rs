@@ -51,7 +51,8 @@ pub fn sources(conn: &Connection) -> Result<Vec<CatalogSource>> {
         "SELECT name, repository, revision, license, attribution, license_exception, retired,
                 (SELECT COUNT(*) FROM symbol s JOIN lib l ON l.id = s.lib_id
                   WHERE l.source_id = source.id)
-              + (SELECT COUNT(*) FROM retired_symbol r WHERE r.source_id = source.id)
+              + (SELECT COUNT(*) FROM retired_symbol r WHERE r.source_id = source.id),
+                license_url, changes
            FROM source ORDER BY id",
     )?;
     let sources = stmt
@@ -59,6 +60,8 @@ pub fn sources(conn: &Connection) -> Result<Vec<CatalogSource>> {
             Ok(CatalogSource {
                 origin: origin_from_row(row)?,
                 license_exception: row.get(5)?,
+                license_url: row.get(8)?,
+                changes: row.get(9)?,
                 retired: row.get(6)?,
                 symbol_count: row.get::<_, i64>(7)? as u64,
             })

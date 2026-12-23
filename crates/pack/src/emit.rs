@@ -51,8 +51,9 @@ pub fn build(
 
     for (index, s) in sources.iter().enumerate() {
         tx.execute(
-            "INSERT INTO source(id, name, repository, revision, license, license_exception, attribution, retired)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO source(id, name, repository, revision, license, license_exception, attribution, retired,
+                                license_url, changes)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 source_id(index),
                 s.id,
@@ -61,7 +62,9 @@ pub fn build(
                 s.license,
                 s.license_exception,
                 s.attribution,
-                s.retired
+                s.retired,
+                s.license_url,
+                s.changes
             ],
         )?;
     }
@@ -105,7 +108,7 @@ pub fn build(
             let body_format = body_blob
                 .as_ref()
                 .map(|_| tokito_symbols::BODY_FORMAT_POSTCARD_V1);
-            let pin_count = ps.pins.len() as i64;
+            let pin_count = ps.pin_count() as i64;
             let flags_bits = pack_flags(&ps.flags);
 
             insert.execute(params![
@@ -185,7 +188,7 @@ pub fn build(
                 description(props),
                 enrich_keywords(
                     &symbol.name,
-                    retired.root().pins.len() as i64,
+                    retired.root().pin_count() as i64,
                     prop_either(props, "ki_keywords", "keywords")
                 ),
                 prop_either(props, "ki_fp_filters", "fp_filters"),

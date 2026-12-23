@@ -5,8 +5,10 @@
       "repository": "https://gitlab.com/kicad/libraries/kicad-symbols",
       "commit": "63659d9742145fe38f5a04081971d3ca3944c313",
       "license": "CC-BY-SA-4.0 WITH KiCad-libraries-exception",
+      "license_url": "https://creativecommons.org/licenses/by-sa/4.0/legalcode",
       "license_exception": "To the extent that the creation of electronic designs that use 'Licensed Material' can be considered to be 'Adapted Material', then the copyright holder waives article 3 of the license with respect to these designs and any generated files which use data provided as part of the 'Licensed Material'.",
       "attribution": "KiCad Symbol Libraries by the KiCad Developers and the KiCad library contributors",
+      "changes": "Converted from KiCad symbol files to the Tokito catalog format.",
       "symbols": ""
     },
     {
@@ -14,8 +16,10 @@
       "repository": "https://gitlab.com/kicad/libraries/kicad-symbols",
       "commit": "90c39c3880f0062a56b5944d428edc846968d72b",
       "license": "CC-BY-SA-4.0 WITH KiCad-libraries-exception",
+      "license_url": "https://creativecommons.org/licenses/by-sa/4.0/legalcode",
       "license_exception": "To the extent that the creation of electronic designs that use 'Licensed Material' can be considered to be 'Adapted Material', then the copyright holder waives article 3 of the license with respect to these designs and any generated files which use data provided as part of the 'Licensed Material'.",
       "attribution": "KiCad Symbol Libraries by the KiCad Developers and the KiCad library contributors",
+      "changes": "Converted from KiCad symbol files to the Tokito catalog format. Only symbols that the current KiCad pin lacks are included.",
       "symbols": "",
       "retired": true
     },
@@ -24,8 +28,10 @@
       "repository": "https://github.com/DawidCislo/Alternate-KiCad-Library",
       "commit": "cf93181d5934eca1b0560f66895f1b06958700f7",
       "license": "CC-BY-SA-4.0 WITH KiCad-libraries-exception",
+      "license_url": "https://creativecommons.org/licenses/by-sa/4.0/legalcode",
       "license_exception": "To the extent that the creation of electronic designs that use 'Licensed Material' can be considered to be 'Adapted Material', then the copyright holder waives article 3 of the license with respect to these designs and any generated files which use data provided as part of the 'Licensed Material'.",
       "attribution": "Alternate KiCad Library by Dawid Cisło, a derivative of the KiCad Library made by the KiCad community",
+      "changes": "Converted from KiCad symbol files to the Tokito catalog format. Library prefixes in symbol names and alternate drawings with other pins than the normal one are removed.",
       "symbols": "symbols",
       "strip_library_prefix": true
     },
@@ -34,7 +40,9 @@
       "repository": "https://github.com/sparkfun/SparkFun-KiCad-Libraries",
       "commit": "07c18b5615d41bbc062f542906ab9c5d959cd9ce",
       "license": "CC-BY-4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/legalcode",
       "attribution": "SparkFun KiCad Libraries by SparkFun Electronics",
+      "changes": "Converted from KiCad symbol files to the Tokito catalog format. Symbols identical to an official KiCad symbol, and alternate drawings with other pins than the normal one, are removed.",
       "symbols": "symbols"
     },
     {
@@ -42,8 +50,10 @@
       "repository": "https://github.com/espressif/kicad-libraries",
       "commit": "d5b68fd9269c639b3a60681e00b91df33b4db4a3",
       "license": "CC-BY-SA-4.0 WITH KiCad-libraries-exception",
+      "license_url": "https://creativecommons.org/licenses/by-sa/4.0/legalcode",
       "license_exception": "To the extent that the creation of electronic designs that use 'Licensed Material' can be considered to be 'Adapted Material', then the copyright holder waives article 3 of the license with respect to these designs and any generated files which use data provided as part of the 'Licensed Material'.",
       "attribution": "Espressif KiCad Libraries by Espressif Systems",
+      "changes": "Converted from KiCad symbol files to the Tokito catalog format.",
       "symbols": "symbols"
     },
     {
@@ -51,7 +61,9 @@
       "repository": "https://github.com/hlord2000/nordic-lib-kicad",
       "commit": "05a4dae2427fde6be0e190d6c9169eae1b3dae51",
       "license": "CERN-OHL-P-2.0",
+      "license_url": "https://spdx.org/licenses/CERN-OHL-P-2.0.html",
       "attribution": "nordic-lib-kicad by hlord2000, a community library that is not published by Nordic Semiconductor",
+      "changes": "Converted from KiCad symbol files to the Tokito catalog format.",
       "symbols": "symbols"
     }
   ]

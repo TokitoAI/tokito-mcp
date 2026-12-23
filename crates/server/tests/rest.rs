@@ -212,8 +212,9 @@ async fn manifest_and_symbols_name_their_source() {
     conn.execute_batch(
         "INSERT INTO source VALUES
            (1, 'new', 'https://example.invalid/r', printf('%040d', 1),
-            'CC-BY-SA-4.0 WITH KiCad-libraries-exception', 'exception text', 'Someone', 0),
-           (2, 'old', 'https://example.invalid/r', printf('%040d', 2), 'CC-BY-4.0', NULL, 'Someone', 1);
+            'CC-BY-SA-4.0 WITH KiCad-libraries-exception', 'exception text', 'Someone', 0,
+            'https://example.invalid/l', 'converted'),
+           (2, 'old', 'https://example.invalid/r', printf('%040d', 2), 'CC-BY-4.0', NULL, 'Someone', 1, NULL, NULL);
          INSERT INTO lib(id, name, source_id) VALUES (1, 'Device', 1);
          INSERT INTO symbol(lib_id, name) VALUES (1, 'R'), (1, 'C');
          INSERT INTO meta VALUES ('symbol_count', '2');",
@@ -247,6 +248,8 @@ async fn manifest_and_symbols_name_their_source() {
                 "commit": format!("{:040}", 1),
                 "license": "CC-BY-SA-4.0 WITH KiCad-libraries-exception",
                 "license_exception": "exception text",
+                "license_url": "https://example.invalid/l",
+                "changes": "converted",
                 "attribution": "Someone",
                 "retired": false,
                 "symbol_count": 2,

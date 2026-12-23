@@ -17,6 +17,9 @@ pub struct SourceSpec {
     pub license: String,
     /// Text of the exception a `WITH` expression names.
     pub license_exception: Option<String>,
+    pub license_url: String,
+    /// How the packed data differs from the original, as the licences ask.
+    pub changes: String,
     pub attribution: String,
     /// Directory holding the symbol libraries; empty for the repository root.
     pub symbols: String,
@@ -68,8 +71,11 @@ fn parse(text: &str) -> anyhow::Result<Vec<SourceSpec>> {
             "{id}: repository must be an https URL"
         );
         ensure!(
-            !s.license.is_empty() && !s.attribution.is_empty(),
-            "{id}: license and attribution are required"
+            ![&s.license, &s.attribution, &s.changes]
+                .iter()
+                .any(|text| text.is_empty())
+                && s.license_url.starts_with("https://"),
+            "{id}: license, license_url, attribution and changes are required"
         );
         ensure!(
             s.license.contains(" WITH ") == s.license_exception.is_some(),
@@ -101,10 +107,20 @@ mod tests {
     }
 
     #[test]
+    fn every_licence_text_is_in_the_repository() {
+        let licenses = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../licenses");
+        for source in parse(include_str!("../sources.json")).unwrap() {
+            let id = source.license.split(' ').next().unwrap();
+            let text = std::fs::read_to_string(licenses.join(format!("{id}.txt"))).unwrap();
+            assert!(text.len() > 5_000, "{id}");
+        }
+    }
+
+    #[test]
     fn rejects_unpinned_or_unlicensed_sources() {
         let entry = |commit: &str, license: &str| {
             format!(
-                r#"{{"sources":[{{"id":"a","repository":"https://example.invalid/a","commit":"{commit}","license":"{license}","attribution":"A","symbols":""}}]}}"#
+                r#"{{"sources":[{{"id":"a","repository":"https://example.invalid/a","commit":"{commit}","license":"{license}","license_url":"https://example.invalid/l","changes":"C","attribution":"A","symbols":""}}]}}"#
             )
         };
         let pin = "a".repeat(40);

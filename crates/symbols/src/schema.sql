@@ -17,7 +17,9 @@ CREATE TABLE IF NOT EXISTS source (
     license           TEXT    NOT NULL,              -- SPDX expression
     license_exception TEXT,                          -- text of the WITH exception
     attribution       TEXT    NOT NULL,
-    retired           INTEGER NOT NULL DEFAULT 0
+    retired           INTEGER NOT NULL DEFAULT 0,
+    license_url       TEXT,
+    changes           TEXT                           -- how the data was modified
 );
 
 CREATE TABLE IF NOT EXISTS lib (

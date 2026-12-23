@@ -18,6 +18,12 @@ pub struct Entry {
     hash: String,
 }
 
+impl Entry {
+    pub fn is_regular(&self) -> bool {
+        self.mode == "100644" || self.mode == "100755"
+    }
+}
+
 /// List the tree of `root`'s HEAD, which must be exactly `revision`.
 pub fn list(root: &Path, revision: &str) -> anyhow::Result<Vec<Entry>> {
     if revision.len() != 40 || git(root, &["rev-parse", "HEAD"])?.trim() != revision {
@@ -43,6 +49,14 @@ pub fn list(root: &Path, revision: &str) -> anyhow::Result<Vec<Entry>> {
     .collect()
 }
 
+/// Every Git call goes through here: a replace ref would swap the content under
+/// the pinned commit id.
+fn command(root: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.current_dir(root).env("GIT_NO_REPLACE_OBJECTS", "1");
+    command
+}
+
 /// Pass the bytes of each entry to `visit`, in order.
 pub fn read(
     root: &Path,
@@ -50,8 +64,7 @@ pub fn read(
     max_bytes: usize,
     mut visit: impl FnMut(&Entry, Vec<u8>) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let mut child = Command::new("git")
-        .current_dir(root)
+    let mut child = command(root)
         .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -61,7 +74,7 @@ pub fn read(
     let result = (|| -> anyhow::Result<()> {
         for entry in entries {
             let (path, hash) = (&entry.path, &entry.hash);
-            if entry.mode != "100644" && entry.mode != "100755" {
+            if !entry.is_regular() {
                 bail!("not a regular committed file: {path}");
             }
             writeln!(input, "{hash}")?;
@@ -101,7 +114,7 @@ pub fn read(
 }
 
 fn git(root: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let output = Command::new("git").current_dir(root).args(args).output()?;
+    let output = command(root).args(args).output()?;
     if !output.status.success() {
         bail!(
             "cannot verify checkout {root:?}: {}",

@@ -2072,6 +2072,7 @@ dependencies = [
  "postcard",
  "rusqlite",
  "serde",
+ "tempfile",
  "thiserror",
  "tracing",
  "unicode-normalization",

@@ -130,5 +130,10 @@ for _ in $(seq 1 30); do
 done
 [[ "$(docker inspect --format '{{.State.Health.Status}}' "$container")" == "healthy" ]]
 
+echo "--- the image carries the licence notices"
+for file in NOTICE.md licenses/*; do
+  docker exec "$container" cat "/opt/tokito/$file" | cmp - "$file"
+done
+
 bash scripts/protocol-smoke.sh "http://127.0.0.1:${port}/mcp"
 echo "docker smoke passed"

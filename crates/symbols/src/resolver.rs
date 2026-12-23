@@ -40,8 +40,25 @@ impl Resolver {
     }
 
     /// Materialise a symbol by `(lib, name)`. Borrows `&Connection` short.
-    /// Falls back to the retired ids, which no search returns.
+    /// Falls back to the retired ids, which no search returns, and to the
+    /// corrected spelling of a name an earlier release garbled.
     pub fn resolve(&self, conn: &Connection, lib: &str, name: &str) -> Result<Arc<ResolvedSymbol>> {
+        let found = self.resolve_exact(conn, lib, name);
+        let (Err(Error::SymbolNotFound { .. }), Some(fixed)) = (&found, ungarbled(name)) else {
+            return found;
+        };
+        match self.resolve_exact(conn, lib, &fixed) {
+            Err(Error::SymbolNotFound { .. }) => found,
+            other => other,
+        }
+    }
+
+    fn resolve_exact(
+        &self,
+        conn: &Connection,
+        lib: &str,
+        name: &str,
+    ) -> Result<Arc<ResolvedSymbol>> {
         match lookup_id(conn, lib, name) {
             Err(Error::SymbolNotFound { .. }) => self.resolve_retired(conn, lib, name),
             id => self.resolve_by_id(conn, id?),
@@ -156,6 +173,13 @@ impl Resolver {
         let _ = &mut chain;
         Ok(arc)
     }
+}
+
+/// Releases up to 0.2.3 stored each UTF-8 byte of a name as its own character.
+/// Undo that, or `None` if `name` is not garbled.
+fn ungarbled(name: &str) -> Option<String> {
+    let bytes: Option<Vec<u8>> = name.chars().map(|c| u8::try_from(c).ok()).collect();
+    String::from_utf8(bytes?).ok().filter(|fixed| fixed != name)
 }
 
 fn decode_body(format: Option<&str>, bytes: &[u8]) -> Result<SymbolBody> {
