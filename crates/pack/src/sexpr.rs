@@ -22,8 +22,6 @@ pub enum ParseError {
     UnbalancedClose(usize),
     #[error("unterminated string starting at byte {0}")]
     UnterminatedString(usize),
-    #[error("invalid UTF-8 in string starting at byte {0}")]
-    InvalidUtf8(usize),
     #[error("trailing garbage after root expression at byte {0}")]
     Trailing(usize),
     #[error("nesting too deep (exceeded {MAX_DEPTH}) at byte {0}")]
@@ -104,7 +102,8 @@ fn parse_str(b: &[u8], cur: &mut usize) -> Result<String, ParseError> {
             }
             b'"' => {
                 *cur += 1;
-                return String::from_utf8(out).map_err(|_| ParseError::InvalidUtf8(start));
+                // The input is a `&str`, and only ASCII bytes are dropped or swapped.
+                return Ok(String::from_utf8(out).expect("escapes preserve UTF-8"));
             }
             c => {
                 out.push(c);
@@ -124,7 +123,7 @@ fn parse_atom(b: &[u8], cur: &mut usize) -> String {
         }
         *cur += 1;
     }
-    // UTF-8 safety: atoms in .kicad_sym are ASCII identifiers / numbers
+    // Atoms end only at ASCII bytes, so the slice is valid UTF-8 and nothing is replaced.
     String::from_utf8_lossy(&b[start..*cur]).into_owned()
 }
 
@@ -205,6 +204,17 @@ mod tests {
         let s = parse(r#"(p "with \"quotes\" and \\slash")"#).unwrap();
         let v = s.as_list().unwrap()[1].as_str_node().unwrap();
         assert_eq!(v, "with \"quotes\" and \\slash");
+    }
+
+    #[test]
+    fn control_and_unknown_escapes_in_strings() {
+        let s = parse(r#"(p "a\nb\rc\td\qe")"#).unwrap();
+        let v = s.as_list().unwrap()[1].as_str_node().unwrap();
+        assert_eq!(v, "a\nb\rc\tdqe");
+        assert!(matches!(
+            parse(r#""abc\"#),
+            Err(ParseError::UnterminatedString(0))
+        ));
     }
 
     #[test]
