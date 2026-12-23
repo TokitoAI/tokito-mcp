@@ -410,3 +410,91 @@ async fn an_mcp_tool_call_that_cannot_finish_times_out_and_frees_its_slot() {
     );
     fill_slots(&app).await;
 }
+
+/// A sessionless call gets no response headers until the tool is done, so the
+/// HTTP timeout is in the race too.
+#[tokio::test]
+async fn a_sessionless_tool_call_times_out_with_an_mcp_error_not_a_408() {
+    let state = common::fixture_app_state();
+    let _blocked = block_pool(&state.pool).await;
+    let app = build_app(state);
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "list_libraries",
+            "arguments": {},
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": { "name": "limits", "version": "0" },
+                "io.modelcontextprotocol/clientCapabilities": {}
+            }
+        }
+    });
+    let mut req = mcp_post(None, Body::from(call.to_string()));
+    for (name, value) in [
+        ("mcp-protocol-version", "2026-07-28"),
+        ("mcp-method", "tools/call"),
+        ("mcp-name", "list_libraries"),
+    ] {
+        req.headers_mut().insert(name, value.parse().unwrap());
+    }
+
+    let resp = answer(&app, req, REQUEST_TIMEOUT + STUCK).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&body);
+    assert!(
+        body.contains(r#""message":"tool call timed out""#),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_mcp_tool_call_frees_its_slot_at_once() {
+    let state = common::fixture_app_state();
+    let pool = state.pool.clone();
+    let app = build_app(state);
+    let session = open_session(&app).await;
+    let _blocked = block_pool(&pool).await;
+    // Two slots are left: one for the call and one for its cancellation.
+    let _held = hold(&app, MAX_CONCURRENT_REQUESTS - 2, get_libraries).await;
+    let _call = answer(&app, list_libraries_call(&session, 2), STUCK).await;
+
+    let cancel = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": 2 }
+    });
+    let req = mcp_post(Some(&session), Body::from(cancel.to_string()));
+    let status = answer(&app, req, STUCK).await.status();
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    // Both come free well before the tool call would have timed out.
+    let both_free = async {
+        loop {
+            let mut first: Pending = Box::pin(app.clone().oneshot(get_libraries()));
+            let mut second: Pending = Box::pin(app.clone().oneshot(get_libraries()));
+            if futures::poll!(&mut first).is_pending() && futures::poll!(&mut second).is_pending() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(STUCK, both_free)
+        .await
+        .expect("the cancelled call kept its slot");
+}
+
+#[tokio::test]
+async fn the_model_route_takes_no_shared_slot() {
+    let state = common::fixture_app_state();
+    let _blocked = block_pool(&state.pool).await;
+    let app = build_app(state);
+    let _held = fill_slots(&app).await;
+
+    // Refused on its name, before any upstream fetch.
+    let model = get(&app, "/v1/footprint-models/Device/R.exe").await;
+    assert_eq!(model.status(), StatusCode::BAD_REQUEST);
+}

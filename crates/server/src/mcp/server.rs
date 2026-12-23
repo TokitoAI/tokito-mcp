@@ -440,9 +440,9 @@ impl Tokito {
 #[tool_handler]
 impl ServerHandler for Tokito {
     /// Replaces the macro's `call_tool` to keep the request's slot until the
-    /// tool returns, and to end every call within `REQUEST_TIMEOUT`. The
-    /// response headers are already sent, so the HTTP timeout cannot. Dropping
-    /// the call interrupts its query.
+    /// tool returns, to end every call within `TOOL_CALL_TIMEOUT`, and to stop
+    /// one the client cancels. In a session the response headers are already
+    /// sent, so the HTTP timeout cannot. Dropping the call interrupts its query.
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
@@ -453,18 +453,27 @@ impl ServerHandler for Tokito {
             .get::<http::request::Parts>()
             .and_then(|parts| parts.extensions.get::<Slot>())
             .cloned();
+        let cancelled = context.ct.clone();
         let call = self
             .tool_router
             .call(ToolCallContext::new(self, request, context));
-        tokio::time::timeout(crate::REQUEST_TIMEOUT, call)
-            .await
-            .unwrap_or_else(|_| {
-                Err(McpError::new(
-                    ErrorCode::INTERNAL_ERROR,
-                    "tool call timed out".to_string(),
-                    Some(serde_json::json!({ "code": "timeout" })),
-                ))
-            })
+        tokio::select! {
+            outcome = tokio::time::timeout(crate::TOOL_CALL_TIMEOUT, call) => {
+                outcome.unwrap_or_else(|_| {
+                    Err(McpError::new(
+                        ErrorCode::INTERNAL_ERROR,
+                        "tool call timed out".to_string(),
+                        Some(serde_json::json!({ "code": "timeout" })),
+                    ))
+                })
+            }
+            // rmcp sends nothing back to a client that cancelled.
+            () = cancelled.cancelled() => Err(McpError::new(
+                ErrorCode::INTERNAL_ERROR,
+                "tool call cancelled".to_string(),
+                None,
+            )),
+        }
     }
 
     fn get_info(&self) -> ServerConfig {
