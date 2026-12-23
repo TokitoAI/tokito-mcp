@@ -92,6 +92,14 @@ exec docker run "${docker_args[@]}" "$CI_IMAGE" bash -euo pipefail -c '
       "https://github.com/TokitoAI/"
   fi
 
+  # Two agents share the target volume, and cargo decides what is fresh by file
+  # time. A checkout made while another branch was compiling looks older than
+  # that output, so cargo would link the crates of the other branch. Hold
+  # the volume for the whole recipe, then mark this checkout as newest.
+  exec 9>/work/target/.tokito-ci.lock
+  flock 9
+  find /work/crates -type f -exec touch {} +
+
   exec setpriv --reuid="$BUILD_UID" --regid="$BUILD_UID" --clear-groups \
     env HOME=/home/build \
         PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
