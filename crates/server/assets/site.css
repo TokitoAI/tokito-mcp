@@ -205,7 +205,7 @@ main > section[id] { padding-block: clamp(44px, 5.5vw, 80px); }
 .section-head p { color: var(--muted); }
 .client { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.7fr); gap: 16px 72px; padding-block: 24px; border-top: 1px solid var(--line); }
 .client p { margin-top: 6px; color: var(--muted); font-size: 15px; }
-.code { position: relative; border-radius: 12px; background: var(--raised); }
+.code { position: relative; align-self: start; border-radius: 12px; background: var(--raised); }
 .code pre { padding: 14px 88px 14px 18px; font-size: 14px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
 .copy { position: absolute; top: 4px; right: 4px; min-width: 74px; min-height: 44px; border: 0; border-radius: 9px; background: none; color: var(--accent); font-size: 14px; font-weight: 600; }
 .copy:hover { background: var(--bench); }
