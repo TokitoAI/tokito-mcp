@@ -344,6 +344,30 @@ async fn list_libraries_tool_returns_both() {
 }
 
 #[tokio::test]
+async fn get_symbol_tool_reports_the_origin() {
+    let state = common::fixture_app_state();
+    state
+        .conn
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO source VALUES (1, 'upstream', 'https://example.invalid/r',
+               printf('%040d', 1), 'CC-BY-4.0', NULL, 'Someone', 0);
+             UPDATE lib SET source_id = 1 WHERE name = 'Device';",
+        )
+        .unwrap();
+    let app = build_app(state);
+    let sid = open_session_on(&app).await;
+    let args = json!({"lib": "Device", "name": "R"});
+    let msg = call_tool(&app, &sid, 2, "get_symbol", args).await;
+    let text = msg["result"]["content"][0]["text"].as_str().unwrap();
+    let symbol: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(symbol["origin"]["source"], "upstream");
+    assert_eq!(symbol["origin"]["license"], "CC-BY-4.0");
+    assert_eq!(symbol["origin"]["attribution"], "Someone");
+}
+
+#[tokio::test]
 async fn get_symbol_with_unknown_returns_tool_error() {
     let app = build_app(common::fixture_app_state());
     let sid = open_session_on(&app).await;

@@ -114,6 +114,7 @@ pub fn resolve_generated_revision(r: &GeneratedRevision<'_>) -> anyhow::Result<R
         parent: None,
         body: emit::build_body(&parsed),
         tokito_sym: Some(r.symbol_text.to_string()),
+        origin: None,
     })
 }
 

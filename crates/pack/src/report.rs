@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::emit::Stats;
+use tokito_symbols::model::CatalogSource;
+
+use crate::{catalog::Findings, emit::Stats};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Manifest {
@@ -21,6 +23,7 @@ pub struct Manifest {
     pub symbol_count: u64,
     pub root_count: u64,
     pub extends_count: u64,
+    pub sources: Vec<CatalogSource>,
     pub artifacts: Vec<Artifact>,
 }
 
@@ -34,6 +37,9 @@ pub struct Artifact {
 pub struct Report {
     pub manifest: Manifest,
     pub top_libs: Vec<(String, u64)>,
+    /// Per source, live symbols naming a footprint this catalog lacks. Empty
+    /// when the build packed no footprints.
+    pub missing_footprints: Vec<(String, u64)>,
 }
 
 impl Report {
@@ -43,6 +49,7 @@ impl Report {
         generator_version: String,
         generated_at: String,
         schema_version: u32,
+        sources: Vec<CatalogSource>,
     ) -> Self {
         Self {
             manifest: Manifest {
@@ -54,9 +61,11 @@ impl Report {
                 symbol_count: stats.symbol_count as u64,
                 root_count: stats.root_count as u64,
                 extends_count: stats.extends_count as u64,
+                sources,
                 artifacts: vec![],
             },
             top_libs: vec![],
+            missing_footprints: vec![],
         }
     }
 }
@@ -95,6 +104,25 @@ pub fn collect_top_libs(
     Ok(rows)
 }
 
+/// Count live symbols whose `Footprint` is not among the packed footprints.
+pub fn collect_missing_footprints(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<Vec<(String, u64)>> {
+    let mut stmt = conn.prepare(
+        "SELECT o.name, COUNT(*) FROM symbol s
+           JOIN lib l ON l.id = s.lib_id JOIN source o ON o.id = l.source_id
+          WHERE s.footprint <> '' AND NOT EXISTS (
+                SELECT 1 FROM footprint_source f
+                 WHERE f.library = substr(s.footprint, 1, instr(s.footprint, ':') - 1)
+                   AND f.name = substr(s.footprint, instr(s.footprint, ':') + 1))
+          GROUP BY o.id ORDER BY o.id",
+    )?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?
+        .collect();
+    rows
+}
+
 pub fn write_manifest(out_dir: &Path, manifest: &Manifest) -> std::io::Result<PathBuf> {
     let path = out_dir.join("manifest.json");
     let text = serde_json::to_string_pretty(manifest)?;
@@ -102,10 +130,36 @@ pub fn write_manifest(out_dir: &Path, manifest: &Manifest) -> std::io::Result<Pa
     Ok(path)
 }
 
+/// Write the findings alone, for a build they stop.
+pub fn write_failed_build_log(out_dir: &Path, findings: &Findings) -> std::io::Result<PathBuf> {
+    let path = out_dir.join("build.log");
+    let mut f = std::fs::File::create(&path)?;
+    writeln!(f, "tokito-mcp-pack build FAILED")?;
+    writeln!(f, "=====================================")?;
+    writeln!(f)?;
+    write_findings(&mut f, findings)?;
+    Ok(path)
+}
+
+fn write_findings(f: &mut impl Write, findings: &Findings) -> std::io::Result<()> {
+    for (title, list) in [
+        ("Library name collisions", &findings.library_collisions),
+        ("Duplicate ids", &findings.duplicate_ids),
+        ("Dangling extends", &findings.dangling_extends),
+        ("Symbols without pins", &findings.pinless),
+    ] {
+        writeln!(f, "{title}: {}", list.len())?;
+        for item in list {
+            writeln!(f, "  - {item}")?;
+        }
+    }
+    writeln!(f)
+}
+
 pub fn write_build_log(
     out_dir: &Path,
     report: &Report,
-    dangling_extends: &[(String, String, String)],
+    findings: &Findings,
 ) -> std::io::Result<PathBuf> {
     let path = out_dir.join("build.log");
     let mut f = std::fs::File::create(&path)?;
@@ -114,11 +168,6 @@ pub fn write_build_log(
     writeln!(f, "tokito-mcp-pack build report")?;
     writeln!(f, "=====================================")?;
     writeln!(f)?;
-    writeln!(
-        f,
-        "Source:     gitlab.com/kicad/libraries/kicad-symbols @ {}",
-        m.source_commit
-    )?;
     writeln!(f, "Generated:  {}", m.generated_at)?;
     writeln!(f, "Generator:  tokito-mcp-pack {}", m.generator_version)?;
     writeln!(f, "Schema:     v{}", m.schema_version)?;
@@ -131,7 +180,26 @@ pub fn write_build_log(
         "  Symbols:          {}  ({} root + {} extending)",
         m.symbol_count, m.root_count, m.extends_count
     )?;
-    writeln!(f, "  Dangling extends: {}", dangling_extends.len())?;
+    writeln!(f)?;
+
+    writeln!(f, "Sources")?;
+    writeln!(f, "-------")?;
+    for s in &m.sources {
+        let origin = &s.origin;
+        writeln!(
+            f,
+            "  {:24}  {:>6}  {}{}",
+            origin.source,
+            s.symbol_count,
+            origin.license,
+            if s.retired {
+                "  (retired: resolvable, not searched or in the totals)"
+            } else {
+                ""
+            }
+        )?;
+        writeln!(f, "    {} @ {}", origin.repository, origin.commit)?;
+    }
     writeln!(f)?;
 
     if !report.top_libs.is_empty() {
@@ -159,16 +227,16 @@ pub fn write_build_log(
         writeln!(f)?;
     }
 
-    if !dangling_extends.is_empty() {
-        writeln!(f, "Dangling extends ({}):", dangling_extends.len())?;
-        for (lib, name, parent) in dangling_extends.iter().take(50) {
-            writeln!(f, "  - {}:{} -> {}", lib, name, parent)?;
-        }
-        if dangling_extends.len() > 50 {
-            writeln!(f, "  … ({} more)", dangling_extends.len() - 50)?;
+    if !report.missing_footprints.is_empty() {
+        writeln!(f, "Symbols naming a footprint this catalog lacks")?;
+        writeln!(f, "---------------------------------------------")?;
+        for (source, n) in &report.missing_footprints {
+            writeln!(f, "  {source:24}  {n:>6}")?;
         }
         writeln!(f)?;
     }
+
+    write_findings(&mut f, findings)?;
 
     Ok(path)
 }

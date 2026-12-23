@@ -23,6 +23,8 @@ pub struct ParsedSymbol {
     /// Set of (unit, body_style) tuples discovered from nested sub-symbols.
     pub units: Vec<(u8, u8)>,
     pub flags: ParsedFlags,
+    /// Declared `(power ...)`: a net label, not a part.
+    pub is_power: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -169,8 +171,9 @@ fn extract_symbol(node: &Sexpr) -> Result<ParsedSymbol, ExtractError> {
                 }
             }
             "pin_numbers" => {
-                sym.flags.hide_pin_numbers = find_yes_no(rest, "hide").unwrap_or(false);
+                sym.flags.hide_pin_numbers = is_hidden(rest);
             }
+            "power" => sym.is_power = true,
             "in_bom" => sym.flags.in_bom = first_yes_no(rest),
             "on_board" => sym.flags.on_board = first_yes_no(rest),
             "in_pos_files" => sym.flags.in_pos_files = first_yes_no(rest),
@@ -255,13 +258,17 @@ fn extract_property(rest: &[Sexpr]) -> Result<Option<(String, ParsedProperty)>, 
             }
             "hide" => p.hide = first_yes_no(r),
             "show_name" => p.show_name = first_yes_no(r),
-            "effects" => read_effects(
-                r,
-                &mut p.font_size,
-                &mut p.italic,
-                &mut p.bold,
-                &mut p.justify,
-            ),
+            "effects" => {
+                // Before KiCad 10 `hide` sat inside `effects`.
+                p.hide |= is_hidden(r);
+                read_effects(
+                    r,
+                    &mut p.font_size,
+                    &mut p.italic,
+                    &mut p.bold,
+                    &mut p.justify,
+                );
+            }
             _ => {}
         }
     }
@@ -516,15 +523,12 @@ fn first_yes_no(rest: &[Sexpr]) -> bool {
         .unwrap_or(false)
 }
 
-fn find_yes_no(rest: &[Sexpr], key: &str) -> Option<bool> {
-    for item in rest {
-        if let Some((h, r)) = item.list_head() {
-            if h == key {
-                return Some(first_yes_no(r));
-            }
-        }
-    }
-    None
+/// `(hide yes)`, or the bare `hide` older files use.
+fn is_hidden(rest: &[Sexpr]) -> bool {
+    rest.iter().any(|item| match item {
+        Sexpr::Atom(word) => word == "hide",
+        _ => matches!(item.list_head(), Some(("hide", value)) if first_yes_no(value)),
+    })
 }
 
 fn read_effects(
@@ -682,6 +686,27 @@ mod tests {
         assert_eq!(s.extends.as_deref(), Some("ATmega48PV-10A"));
         assert_eq!(s.pins.len(), 0);
         assert_eq!(s.graphics.len(), 0);
+    }
+
+    #[test]
+    fn reads_hide_in_every_file_version() {
+        for (pins, effects, direct) in [
+            ("hide", "(effects (font (size 1 1)) hide)", ""),
+            ("hide", "(effects (font (size 1 1)) (hide yes))", ""),
+            ("(hide yes)", "(effects (font (size 1 1)))", "(hide yes)"),
+        ] {
+            let text = format!(
+                r#"(kicad_symbol_lib (symbol "X" (pin_numbers {pins})
+                  (property "Value" "X" (at 0 0 0) (effects (font (size 1 1))))
+                  (property "Footprint" "F" (at 0 0 0) {direct} {effects})))"#
+            );
+            let symbol = extract_lib(&sexpr::parse(&text).unwrap())
+                .unwrap()
+                .remove(0);
+            assert!(symbol.flags.hide_pin_numbers, "{text}");
+            assert!(symbol.properties["Footprint"].hide, "{text}");
+            assert!(!symbol.properties["Value"].hide, "{text}");
+        }
     }
 
     #[test]

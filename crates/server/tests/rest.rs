@@ -203,3 +203,89 @@ async fn part_offer_query_requires_symbol_key() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(v["error"]["code"], "bad_request");
 }
+
+#[tokio::test]
+async fn manifest_and_symbols_name_their_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("symbols.sqlite");
+    let conn = tokito_symbols::db::open_for_build(&path).unwrap();
+    conn.execute_batch(
+        "INSERT INTO source VALUES
+           (1, 'new', 'https://example.invalid/r', printf('%040d', 1),
+            'CC-BY-SA-4.0 WITH KiCad-libraries-exception', 'exception text', 'Someone', 0),
+           (2, 'old', 'https://example.invalid/r', printf('%040d', 2), 'CC-BY-4.0', NULL, 'Someone', 1);
+         INSERT INTO lib(id, name, source_id) VALUES (1, 'Device', 1);
+         INSERT INTO symbol(lib_id, name) VALUES (1, 'R'), (1, 'C');
+         INSERT INTO meta VALUES ('symbol_count', '2');",
+    )
+    .unwrap();
+    let body = postcard::to_stdvec(&tokito_symbols::model::SymbolBody::default()).unwrap();
+    conn.execute(
+        "INSERT INTO retired_symbol VALUES
+           (1, 2, 'Device', 'R_Old', 'R', '', '', '', '', '', NULL, ?1, 'postcard-v1')",
+        [body],
+    )
+    .unwrap();
+    drop(conn);
+    let app = build_app(tokito_mcp_server::state::AppState::open(&path, 16).unwrap());
+    let get = async |uri: &str| -> Value {
+        let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    };
+
+    let manifest = get("/v1/manifest").await;
+    assert_eq!(manifest["symbol_count"], 2, "retired ids are not counted");
+    assert_eq!(
+        manifest["sources"],
+        serde_json::json!([
+            {
+                "source": "new",
+                "repository": "https://example.invalid/r",
+                "commit": format!("{:040}", 1),
+                "license": "CC-BY-SA-4.0 WITH KiCad-libraries-exception",
+                "license_exception": "exception text",
+                "attribution": "Someone",
+                "retired": false,
+                "symbol_count": 2,
+            },
+            {
+                "source": "old",
+                "repository": "https://example.invalid/r",
+                "commit": format!("{:040}", 2),
+                "license": "CC-BY-4.0",
+                "attribution": "Someone",
+                "retired": true,
+                "symbol_count": 1,
+            },
+        ])
+    );
+
+    let live = get("/v1/symbols/Device/R").await;
+    assert_eq!(
+        live["origin"],
+        serde_json::json!({
+            "source": "new",
+            "repository": "https://example.invalid/r",
+            "commit": format!("{:040}", 1),
+            "license": "CC-BY-SA-4.0 WITH KiCad-libraries-exception",
+            "attribution": "Someone",
+        })
+    );
+    assert_eq!(
+        get("/v1/symbols/Device/R_Old").await["origin"]["source"],
+        "old"
+    );
+    assert_eq!(get("/v1/libraries/Device/symbols").await["total"], 2);
+    assert_eq!(get("/v1/libraries").await[0]["symbol_count"], 2);
+}
+
+#[tokio::test]
+async fn unknown_origin_and_sources_are_omitted() {
+    let (_, symbol) = request_json("/v1/symbols/Device/R").await;
+    assert!(symbol.get("origin").is_none());
+    let (_, manifest) = request_json("/v1/manifest").await;
+    assert!(manifest.get("sources").is_none());
+}

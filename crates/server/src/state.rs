@@ -16,7 +16,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::Value;
 use tokito_symbols::{
-    model::{ResolvedSymbol, SymbolRef},
+    model::{CatalogSource, ResolvedSymbol, SymbolRef},
     part_id::PartId,
     Error as SymErr,
 };
@@ -39,7 +39,8 @@ pub struct AppState {
     pub generated: Option<Arc<GeneratedApi>>,
 }
 
-/// What `/v1/manifest` returns. Loaded from the `meta` table at boot.
+/// What `/v1/manifest` returns. Loaded from the artifact at boot. The counts
+/// cover the searchable catalog; retired symbols are counted only in `sources`.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Manifest {
     pub source_commit: String,
@@ -48,6 +49,9 @@ pub struct Manifest {
     pub symbol_count: u64,
     pub lib_count: u64,
     pub generated_at: Option<String>,
+    /// Omitted for an artifact that does not record its sources.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<CatalogSource>,
 }
 
 /// A merged search answer. `degraded` lists what could not be searched.
@@ -257,6 +261,10 @@ fn load_manifest(conn: &Connection) -> Manifest {
             }
         }
     }
+    m.sources = tokito_symbols::db::sources(conn).unwrap_or_else(|error| {
+        tracing::error!(%error, "cannot read the catalog's sources");
+        Vec::new()
+    });
     m
 }
 

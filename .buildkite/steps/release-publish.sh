@@ -3,7 +3,7 @@
 # push it, and cut the GitHub Release.
 #
 # Ported from the retired `.github/workflows/release.yml`. Runs on the host:
-# it drives docker, git clones of the KiCad libraries, and `gh`.
+# it drives docker, git fetches of the pinned libraries, and `gh`.
 #
 # Two credentials, same split as tokito-api's release-publish.sh:
 #   * GHCR push uses a classic PAT from tokito-ghcr-token (App tokens cannot
@@ -40,9 +40,8 @@ if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 1
 fi
 
-# Default pins match the retired workflow. Override with env for a one-off
-# rebuild (the old workflow_dispatch kicad_symbols_ref input).
-KICAD_SYMBOLS_REF="${KICAD_SYMBOLS_REF:-90c39c3880f0062a56b5944d428edc846968d72b}"
+# Symbol sources are pinned in crates/pack/sources.json and nowhere else.
+# Override the footprint pin with env for a one-off rebuild.
 KICAD_FOOTPRINTS_REF="${KICAD_FOOTPRINTS_REF:-2b941bf1d97862be429793b46fd52a5add09a2fc}"
 
 require_40_hex() {
@@ -52,7 +51,6 @@ require_40_hex() {
     exit 1
   fi
 }
-require_40_hex KICAD_SYMBOLS_REF "$KICAD_SYMBOLS_REF"
 require_40_hex KICAD_FOOTPRINTS_REF "$KICAD_FOOTPRINTS_REF"
 
 mint_gh_token() {
@@ -112,7 +110,7 @@ if [ "$reuse_published" != 1 ]; then
     python3 scripts/check-version.py --release-tag "$version"
 
   mkdir -p ci-out
-  rm -rf ci-out/kicad-symbols ci-out/kicad-footprints.git
+  rm -rf ci-out/sources ci-out/kicad-footprints.git
   rm -f ci-out/symbols.sqlite ci-out/manifest.json ci-out/build.log \
     ci-out/tokito-mcp-pack ci-out/tokito-mcp-server \
     ci-out/tokito-mcp-server-linux-x86_64 ci-out/SHA256SUMS
@@ -140,10 +138,7 @@ if [ "$reuse_published" != 1 ]; then
       cp /tmp/target/release/tokito-mcp-server /work/ci-out/tokito-mcp-server
     '
 
-  echo "--- clone kicad-symbols @ ${KICAD_SYMBOLS_REF}"
-  git clone --filter=blob:none https://gitlab.com/kicad/libraries/kicad-symbols.git ci-out/kicad-symbols
-  git -C ci-out/kicad-symbols checkout "$KICAD_SYMBOLS_REF"
-  echo "Checked out kicad-symbols @ $(git -C ci-out/kicad-symbols rev-parse HEAD)"
+  scripts/fetch-sources.sh ci-out/sources
 
   echo "--- fetch pinned KiCad footprint objects @ ${KICAD_FOOTPRINTS_REF}"
   git init --bare ci-out/kicad-footprints.git
@@ -157,11 +152,13 @@ if [ "$reuse_published" != 1 ]; then
     --workdir /work \
     "$CI_IMAGE" \
     bash -euo pipefail -c '
-      git config --system --add safe.directory /work
+      # The packer runs git inside every fetched repository, and the host user
+      # owns those. This container is discarded after the step.
+      git config --system --add safe.directory "*"
       ./ci-out/tokito-mcp-pack \
-        --src ci-out/kicad-symbols \
+        --sources crates/pack/sources.json \
+        --checkouts ci-out/sources \
         --out ci-out/symbols.sqlite \
-        --source-commit "'"${KICAD_SYMBOLS_REF}"'" \
         --footprints-src ci-out/kicad-footprints.git \
         --footprints-commit "'"${KICAD_FOOTPRINTS_REF}"'"
     '
@@ -235,9 +232,9 @@ release_notes="$(cat <<EOF
 ## tokito-mcp ${version}
 
 ### Artifacts
-- \`symbols.sqlite\` — the catalog: symbol bodies + FTS index (~26 MB)
+- \`symbols.sqlite\` — the catalog: symbol bodies + FTS index + pinned KiCad footprints
 - \`manifest.json\` — versions, counts, blake3 checksums
-- \`build.log\`     — top libs, dangling extends, sizes
+- \`build.log\`     — sources, findings, top libs, sizes
 - \`tokito-mcp-server-linux-x86_64\` — pre-built server binary
 - \`SHA256SUMS\` — SHA-256 of the files above
 

@@ -10,18 +10,26 @@
 //! (Reference, Value, Description, …); body is 100% the parent's.
 
 use moka::sync::Cache;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::sync::Arc;
 
 use crate::{
-    model::{ResolvedSymbol, SymbolBody},
+    db,
+    model::{Origin, ResolvedSymbol, SymbolBody},
     Error, Result, BODY_FORMAT_POSTCARD_V1, MAX_EXTENDS_DEPTH,
 };
 
-/// Caches resolved symbols by `symbol.id`. Cheap to clone (`Arc` inside).
+/// Caches resolved symbols by row. Cheap to clone (`Arc` inside).
 #[derive(Clone)]
 pub struct Resolver {
-    cache: Cache<i64, Arc<ResolvedSymbol>>,
+    cache: Cache<Row, Arc<ResolvedSymbol>>,
+}
+
+/// `symbol` and `retired_symbol` number their rows independently.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Row {
+    Live(i64),
+    Retired(i64),
 }
 
 impl Resolver {
@@ -32,13 +40,62 @@ impl Resolver {
     }
 
     /// Materialise a symbol by `(lib, name)`. Borrows `&Connection` short.
+    /// Falls back to the retired ids, which no search returns.
     pub fn resolve(&self, conn: &Connection, lib: &str, name: &str) -> Result<Arc<ResolvedSymbol>> {
-        let id = lookup_id(conn, lib, name)?;
-        self.resolve_by_id(conn, id)
+        match lookup_id(conn, lib, name) {
+            Err(Error::SymbolNotFound { .. }) => self.resolve_retired(conn, lib, name),
+            id => self.resolve_by_id(conn, id?),
+        }
+    }
+
+    fn resolve_retired(
+        &self,
+        conn: &Connection,
+        lib: &str,
+        name: &str,
+    ) -> Result<Arc<ResolvedSymbol>> {
+        let not_found = || Error::SymbolNotFound {
+            lib: lib.into(),
+            name: name.into(),
+        };
+        if !db::has_sources(conn)? {
+            return Err(not_found());
+        }
+        let id: i64 = conn
+            .prepare_cached("SELECT id FROM retired_symbol WHERE lib = ?1 AND name = ?2")?
+            .query_row([lib, name], |r| r.get(0))
+            .optional()?
+            .ok_or_else(not_found)?;
+        if let Some(hit) = self.cache.get(&Row::Retired(id)) {
+            return Ok(hit);
+        }
+        let (mut resolved, body, format) =
+            conn.prepare_cached(RETIRED_SQL)?.query_row([id], |r| {
+                let parent: Option<String> = r.get(13)?;
+                let resolved = ResolvedSymbol {
+                    origin: Some(db::origin_from_row(r)?),
+                    ref_des: r.get(5)?,
+                    description: r.get(6)?,
+                    keywords: r.get(7)?,
+                    fp_filters: r.get(8)?,
+                    datasheet: r.get(9)?,
+                    footprint: r.get(10)?,
+                    parent: parent.map(|parent| (lib.to_owned(), parent)),
+                    lib: lib.to_owned(),
+                    name: name.to_owned(),
+                    body: SymbolBody::default(),
+                    tokito_sym: None,
+                };
+                Ok((resolved, r.get::<_, Vec<u8>>(11)?, r.get::<_, String>(12)?))
+            })?;
+        resolved.body = decode_body(Some(&format), &body)?;
+        let resolved = Arc::new(resolved);
+        self.cache.insert(Row::Retired(id), resolved.clone());
+        Ok(resolved)
     }
 
     pub fn resolve_by_id(&self, conn: &Connection, id: i64) -> Result<Arc<ResolvedSymbol>> {
-        if let Some(hit) = self.cache.get(&id) {
+        if let Some(hit) = self.cache.get(&Row::Live(id)) {
             return Ok(hit);
         }
 
@@ -67,17 +124,8 @@ impl Resolver {
             .find_map(|row| row.body.as_ref().map(|b| (row.body_format.as_deref(), b)));
 
         let body = match body_blob {
-            Some((Some(BODY_FORMAT_POSTCARD_V1), bytes)) => {
-                postcard::from_bytes::<SymbolBody>(bytes)?
-            }
-            Some((Some(other), _)) => return Err(Error::UnknownBodyFormat(other.to_string())),
-            Some((None, _)) | None => SymbolBody {
-                pins: vec![],
-                graphics: vec![],
-                units: vec![],
-                props_layout: vec![],
-                flags: Default::default(),
-            },
+            Some((format, bytes)) => decode_body(format, bytes)?,
+            None => SymbolBody::default(),
         };
 
         let parent = if chain.len() > 1 {
@@ -99,14 +147,37 @@ impl Resolver {
             parent,
             body,
             tokito_sym: None,
+            origin: lookup_origin(conn, &leaf.lib_name)?,
         };
 
         let arc = Arc::new(resolved);
-        self.cache.insert(id, arc.clone());
+        self.cache.insert(Row::Live(id), arc.clone());
         // suppress unused warning on chain
         let _ = &mut chain;
         Ok(arc)
     }
+}
+
+fn decode_body(format: Option<&str>, bytes: &[u8]) -> Result<SymbolBody> {
+    match format {
+        Some(BODY_FORMAT_POSTCARD_V1) => Ok(postcard::from_bytes(bytes)?),
+        Some(other) => Err(Error::UnknownBodyFormat(other.to_string())),
+        None => Ok(SymbolBody::default()),
+    }
+}
+
+fn lookup_origin(conn: &Connection, lib: &str) -> Result<Option<Origin>> {
+    if !db::has_sources(conn)? {
+        return Ok(None);
+    }
+    let origin = conn
+        .prepare_cached(
+            "SELECT o.name, o.repository, o.revision, o.license, o.attribution
+               FROM lib l JOIN source o ON o.id = l.source_id WHERE l.name = ?1",
+        )?
+        .query_row([lib], db::origin_from_row)
+        .optional()?;
+    Ok(origin)
 }
 
 fn lookup_id(conn: &Connection, lib: &str, name: &str) -> Result<i64> {
@@ -155,6 +226,13 @@ impl ChainRow {
         })
     }
 }
+
+const RETIRED_SQL: &str = "
+SELECT o.name, o.repository, o.revision, o.license, o.attribution,
+       r.ref_des, r.description, r.keywords, r.fp_filters,
+       r.datasheet, r.footprint, r.body, r.body_format, r.root_name
+  FROM retired_symbol r JOIN source o ON o.id = r.source_id
+ WHERE r.id = ?1";
 
 /// Recursive CTE: starting from `?1`, walk parent_id up to root. Returned in
 /// child-first order; depth-capped to MAX_EXTENDS_DEPTH so a malformed pack
