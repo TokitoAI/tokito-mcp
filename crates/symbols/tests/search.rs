@@ -812,15 +812,21 @@ fn a_part_number_stays_in_the_library_typed_before_it() {
 /// Each term of a number adds to the cost of looking it up.
 #[test]
 fn a_part_number_has_as_many_terms_as_a_name() {
-    let conn = catalog(&[
-        ("A", "AB-1-2-3-4-5-6-7-8x", "", ""),
-        ("A", "AB-1-2-3-4-5-6-7-8-9-0x", "", ""),
-    ]);
-    assert_eq!(
-        found(&conn, "AB-1-2-3-4-5-6-7-8C", 10),
-        ["A:AB-1-2-3-4-5-6-7-8x"]
-    );
-    assert!(found(&conn, "AB-1-2-3-4-5-6-7-8-9-0C", 10).is_empty());
+    // The index separates terms at U+05B0 too, though Rust calls it a letter.
+    for separator in ["-", "\u{5b0}"] {
+        let spell = |name: &str| name.replace('-', separator);
+        let (short, long) = (
+            spell("AB-1-2-3-4-5-6-7-8x"),
+            spell("AB-1-2-3-4-5-6-7-8-9-0x"),
+        );
+        let conn = catalog(&[("A", &short, "", ""), ("A", &long, "", "")]);
+        assert_eq!(
+            found(&conn, &spell("AB-1-2-3-4-5-6-7-8C"), 10),
+            [format!("A:{short}")]
+        );
+        assert!(found(&conn, &spell("AB-1-2-3-4-5-6-7-8-9-0C"), 10).is_empty());
+    }
+    let conn = catalog(&[("A", "AB-1-2-3-4-5-6-7-8x", "", "")]);
     // A word that is too long does not hide a shorter one.
     let query = format!("{}qz9 AB-1-2-3-4-5-6-7-8C", "5-".repeat(29));
     assert_eq!(found(&conn, &query, 10), ["A:AB-1-2-3-4-5-6-7-8x"]);
@@ -843,20 +849,29 @@ fn fts5_queries_are_bounded() {
     let terms = |n| vec!["timer"; n].join(" OR ");
     let initials = |n| vec!["^a"; n].join(" ");
     for query in [
-        prefixes(8),
-        terms(32),
-        initials(32),
+        prefixes(4),
+        terms(16),
+        initials(16),
         format!("\"{}\"", "* ".repeat(20)),
+        format!("NEAR({}) AND timer", "1 ".repeat(15)),
     ] {
         assert!(run(&query).is_ok(), "{query:?}");
     }
     for query in [
-        prefixes(9),
-        terms(33),
-        initials(33),
-        format!("\"{}\"", "1 ".repeat(33)),
-        format!("\"{}\"", "AND ".repeat(33)),
-        format!("NEAR({}, 9)", "1 ".repeat(33)),
+        prefixes(5),
+        terms(17),
+        initials(17),
+        format!("\"{}\"", "1 ".repeat(17)),
+        format!("\"{}\"", "AND ".repeat(17)),
+        format!("NEAR({})", "1 ".repeat(17)),
+        // Operators glued into one word are terms, and so is a bare `NEAR`.
+        format!("timer OR {}", ["AND"; 17].join("_")),
+        format!("timer OR {}", ["OR"; 17].join("_")),
+        format!("timer OR {}", ["OR"; 17].join("\x1a")),
+        ["NEAR"; 17].join(" OR "),
+        // Letters to Rust, separators to FTS5.
+        format!("timer OR {}", "1\u{5b0}".repeat(17)),
+        format!("\"{}\"", "aⒶ".repeat(17)),
     ] {
         assert!(
             matches!(run(&query), Err(tokito_symbols::Error::QueryTooBroad)),

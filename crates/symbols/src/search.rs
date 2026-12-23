@@ -75,7 +75,7 @@ fn run_match_query(
 ) -> Result<Vec<SymbolRef>> {
     match fts5_query(query) {
         Some(expr) => {
-            if is_too_broad(&expr) {
+            if is_too_broad(&expr)? {
                 return Err(crate::Error::QueryTooBroad);
             }
             select(conn, Rows::Fts5(&expr), filters, limit.into(), |_, _| true).map_err(query_error)
@@ -181,7 +181,7 @@ fn find_by_part_number(
     query: &str,
     filters: &Filters<'_>,
 ) -> rusqlite::Result<Vec<SymbolRef>> {
-    let Some(part) = PartNumber::longest_in(query) else {
+    let Some(part) = PartNumber::longest_in(query)? else {
         return Ok(Vec::new());
     };
     let rows = select(
@@ -408,8 +408,8 @@ impl<'a> PartNumber<'a> {
 
     /// The longest word of `query` that looks like a part number: letters and
     /// digits, maybe with separators between them.
-    fn longest_in(query: &'a str) -> Option<Self> {
-        let (lib, typed) = query
+    fn longest_in(query: &'a str) -> rusqlite::Result<Option<Self>> {
+        let numbers = query
             .split(|c: char| c.is_whitespace() || c.is_control())
             .map(|word| {
                 let word = trim_separators(word);
@@ -422,19 +422,27 @@ impl<'a> PartNumber<'a> {
                 (Self::MIN_CHARS..=Self::MAX_CHARS).contains(&number.chars().count())
                     && number.contains(char::is_alphabetic)
                     && number.contains(char::is_numeric)
-                    && count_terms(number) <= Self::MAX_TERMS
-            })
-            .rev()
-            .max_by_key(|(_, number)| number.chars().count())?;
+            });
+        let mut longest: Option<(Option<&str>, &str)> = None;
+        for (lib, number) in numbers {
+            let is_longer =
+                longest.is_none_or(|(_, best)| number.chars().count() > best.chars().count());
+            if is_longer && tokenize(number)?.len() <= Self::MAX_TERMS {
+                longest = Some((lib, number));
+            }
+        }
+        let Some((lib, typed)) = longest else {
+            return Ok(None);
+        };
         let unpacked = PACKING_SUFFIXES
             .iter()
             .find_map(|suffix| strip_suffix_ignore_case(typed, suffix))
             .or_else(|| Self::without_bare_reel(typed));
-        Some(Self {
+        Ok(Some(Self {
             lib,
             typed,
             unpacked,
-        })
+        }))
     }
 
     /// `number` without a `TR` that no separator sets off. After a letter the
@@ -515,13 +523,6 @@ fn strip_suffix_ignore_case<'a>(text: &'a str, suffix: &str) -> Option<&'a str> 
     end.eq_ignore_ascii_case(suffix).then_some(rest)
 }
 
-/// About how many terms [`tokenize`] finds in `text`, without asking FTS5.
-fn count_terms(text: &str) -> usize {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|term| !term.is_empty())
-        .count()
-}
-
 /// Whether the character at `i` is an `x` for "any character". It is a letter
 /// next to another lowercase letter (`ATxmega`, `Coaxial`), and part of a count
 /// between a digit or underscore and a digit (`Conn_01x02`, `SW_DIP_x08`).
@@ -591,20 +592,39 @@ fn is_query_syntax_error(e: &rusqlite::Error) -> bool {
     )
 }
 
+/// The most `*` prefixes in a query written in FTS5 syntax. It is lower than
+/// [`MAX_PREFIX_TERMS`] because these can be a single letter.
+const MAX_FTS5_PREFIXES: usize = 4;
+
 /// The most terms in a query written in FTS5 syntax, not counting operators.
-const MAX_FTS5_TERMS: usize = 32;
+/// The names in a column filter and the distance in a `NEAR` count.
+const MAX_FTS5_TERMS: usize = 16;
 
 /// Whether an FTS5 expression would hold the catalog for too long. FTS5 reads
 /// every row of every term, even of one repeated, and a prefix has the most.
-fn is_too_broad(expr: &str) -> bool {
+fn is_too_broad(expr: &str) -> rusqlite::Result<bool> {
     // Every other piece is inside a string, where a `*` or `AND` is only text.
     let syntax = || expr.split('"').step_by(2);
     let prefixes = syntax().flat_map(|text| text.matches('*')).count();
-    let operators = syntax()
-        .flat_map(|text| text.split(|c: char| !c.is_alphanumeric()))
-        .filter(|word| is_operator(word))
-        .count();
-    prefixes > MAX_PREFIX_TERMS || count_terms(expr) - operators > MAX_FTS5_TERMS
+    let operators: usize = syntax().map(count_operators).sum();
+    Ok(prefixes > MAX_FTS5_PREFIXES || tokenize(expr)?.len() - operators > MAX_FTS5_TERMS)
+}
+
+/// How many words of `syntax`, a piece of an FTS5 expression outside any
+/// string, FTS5 reads as operators and not as terms. `OR_OR` is one word and
+/// two terms, and `NEAR` is a term unless a parenthesis follows.
+fn count_operators(syntax: &str) -> usize {
+    let mut operators = 0;
+    let mut rest = syntax;
+    while !rest.is_empty() {
+        let (word, after) = rest.split_at(rest.find(ends_bareword).unwrap_or(rest.len()));
+        let opens_group = || after.trim_start_matches(is_fts5_space).starts_with('(');
+        if is_operator(word) && (word != "NEAR" || opens_group()) {
+            operators += 1;
+        }
+        rest = after.strip_prefix(ends_bareword).unwrap_or(after);
+    }
+    operators
 }
 
 /// The columns of `symbol_fts`, the only names FTS5 accepts in a column filter.
@@ -665,7 +685,6 @@ fn initial_token_query(query: &str) -> String {
 /// `Device:R` symbol id, which FTS5 would reject as an unknown column.
 fn has_column_filter(query: &str) -> bool {
     let is_column = |word: &str| FTS_COLUMNS.iter().any(|c| c.eq_ignore_ascii_case(word));
-    let ends_bareword = |c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && c != '_';
     let after_column = query.match_indices(':').any(|(colon, _)| {
         let before = query[..colon].trim_end_matches(is_fts5_space);
         is_column(before.rsplit(ends_bareword).next().unwrap_or_default())
@@ -679,6 +698,12 @@ fn has_column_filter(query: &str) -> bool {
 
 fn is_fts5_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r')
+}
+
+/// Whether `c` cannot be part of an unquoted FTS5 word. The control character
+/// is one FTS5 allows there.
+fn ends_bareword(c: char) -> bool {
+    c.is_ascii() && !c.is_ascii_alphanumeric() && !matches!(c, '_' | '\x1a')
 }
 
 /// Parses `term` as a whole `<1-2 digits>x<1-2 digits>` row/column token and
@@ -726,7 +751,8 @@ fn match_row_col(chars: &[char]) -> Option<(String, usize)> {
 #[cfg(test)]
 mod plain_query_tests {
     use super::{
-        fts5_query, is_wildcard, match_all, padded_row_col, tokenize, MAX_PREFIX_TERMS, TOKENIZER,
+        count_operators, fts5_query, is_wildcard, match_all, padded_row_col, tokenize,
+        MAX_PREFIX_TERMS, TOKENIZER,
     };
 
     // --- padded_row_col: the row/col pattern matcher ---
@@ -824,6 +850,20 @@ mod plain_query_tests {
             ("^quad AND_gate", "^quad AND_gate"),
         ] {
             assert_eq!(fts5_query(query).as_deref(), Some(expr));
+        }
+    }
+
+    #[test]
+    fn only_whole_words_are_operators() {
+        for (syntax, operators) in [
+            ("a AND b OR(c)NOT d", 3),
+            ("NEAR(a b) NEAR \t(c d)", 2),
+            ("a NEAR b NEAR", 0),
+            ("AND_AND _OR OR\u{5b0} ANDⒶ NOT\x1aNOT", 0),
+            ("and Or near(a)", 0),
+            ("", 0),
+        ] {
+            assert_eq!(count_operators(syntax), operators, "{syntax:?}");
         }
     }
 
