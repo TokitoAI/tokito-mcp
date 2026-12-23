@@ -1,18 +1,11 @@
-//! TokitoAI/tokito-mcp#106 review (P1) — hostile `/v1/search` queries must
-//! never surface as a 500. `search::normalize_query`'s rewrite runs ahead of
-//! every FTS5 `MATCH`; this exercises the exact probe table from the review
-//! at the HTTP boundary, where a raw SQL failure would otherwise turn into
-//! `AppError::Symbols(_) -> 500` for a caller who did nothing wrong (or, for
-//! the queries #105's normalization itself could mangle, wrong on FTS5's
-//! terms alone).
+//! TokitoAI/tokito-mcp#106 review (P1): hostile `/v1/search` queries must
+//! never surface as a 500, where a raw SQL failure would otherwise turn into
+//! `AppError::Symbols(_) -> 500` for a caller who did nothing wrong.
 //!
 //! Two buckets:
-//!   - genuinely malformed FTS5 syntax (`he"llo`, an unterminated quote) —
-//!     these must 400, not 500.
-//!   - everything else (including inputs #105's rewrite could have turned
-//!     malformed, like `fp_filters:Connector*` or `AND_gate`) — these must
-//!     come back 200, exactly like they did before #105 ever touched the
-//!     query.
+//!   - malformed FTS5 syntax (`he"llo`, an unterminated quote) must be a 400
+//!     with the fixed message clients rely on.
+//!   - everything else, ordinary punctuation included, must be a 200.
 
 use axum::{
     body::Body,
@@ -78,6 +71,11 @@ const HOSTILE_PROBES: &[&str] = &[
     "(pin OR header)",
     "NEAR(pin header)",
     "コネクタ",
+    "USB-C",
+    "1:4",
+    "AND gate",
+    "name:",
+    "\0",
 ];
 
 #[tokio::test]
@@ -97,21 +95,41 @@ async fn no_hostile_probe_ever_returns_500() {
 /// `bad_request` error code REST callers already key off of.
 #[tokio::test]
 async fn malformed_quote_syntax_returns_400_not_500() {
-    for query in ["he\"llo", "unterminated \"quote"] {
+    for query in ["he\"llo", "unterminated \"quote", "AND gate", "name:"] {
         let (status, body) = search(query).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "query {query:?}");
         assert_eq!(body["error"]["code"], "bad_request");
+        assert_eq!(
+            body["error"]["message"],
+            tokito_symbols::INVALID_QUERY_CLIENT_MESSAGE
+        );
     }
 }
 
-/// Queries that already carry FTS5 syntax markers — a column filter, parens
-/// (including `NEAR(...)`), a standalone boolean operator hiding behind an
-/// underscore — are passed straight through unmodified rather than rewritten
-/// by `normalize_query`, so they keep exactly their pre-#105 (valid, 200)
-/// behavior. This is the regression the review flagged: desugaring
-/// `fp_filters:Connector*`'s underscore split the column name into a
-/// bareword plus a bogus reference, and desugaring `AND_gate` resurrected
-/// `AND` as a real operator with no operand — both used to 500.
+/// Ordinary punctuation is text to split on, not FTS5 syntax
+/// (TokitoAI/tokito-mcp#152): each of these used to be a 400.
+#[tokio::test]
+async fn punctuated_text_returns_200() {
+    for query in [
+        "USB-C",
+        "RS-485",
+        "3.3V",
+        "1/4W",
+        "STM32F103C8T6-TR",
+        "1:4",
+        "Device:R",
+        "AND-gate",
+        "+-./,;",
+    ] {
+        let (status, body) = search(query).await;
+        assert_eq!(status, StatusCode::OK, "query {query:?} body={body:?}");
+    }
+    let (_, body) = search("low-noise,dip-8").await;
+    assert_eq!(body["items"][0]["name"], "LMxxx_A", "body={body:?}");
+}
+
+/// Valid FTS5 syntax reaches FTS5 as written, and an operator word glued to
+/// another by an underscore is plain text. Both are a 200.
 #[tokio::test]
 async fn syntax_bearing_queries_keep_pre_pr_200_behavior() {
     for query in [
@@ -127,12 +145,8 @@ async fn syntax_bearing_queries_keep_pre_pr_200_behavior() {
     }
 }
 
-/// A lone underscore (or run of them) tokenizes to nothing under
-/// `unicode61`, so FTS5 happily accepts it as a zero-token `MATCH` and
-/// returns no rows — but naively desugaring it to a space and sending that
-/// to FTS5 is a syntax error, since an empty `MATCH` argument doesn't parse
-/// at all. `normalize_query` must fall back to the original text rather than
-/// forwarding whitespace.
+/// A lone underscore (or run of them) has no term in it, so it matches nothing.
+/// An empty `MATCH` argument would be a syntax error.
 #[tokio::test]
 async fn underscore_only_queries_return_200_empty() {
     for query in ["_", "__"] {
@@ -203,8 +217,7 @@ async fn row_decode_failure_on_a_matched_row_stays_500_with_a_generic_message() 
 }
 
 /// Same failure, reached through `find_compatible`'s query-present branch —
-/// pinned separately since that branch has its own, independently narrowed
-/// error mapping (`query_error`, not `run_match_query`).
+/// pinned separately since it is a different endpoint.
 #[tokio::test]
 async fn row_decode_failure_via_find_compatible_also_stays_500() {
     let app = build_app(common::fixture_app_state_with_corrupt_description());
