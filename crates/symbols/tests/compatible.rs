@@ -81,6 +81,35 @@ fn combines_query_and_structured_filter() {
 }
 
 #[test]
+fn query_matches_the_way_search_does() {
+    let conn = common::fixture_db_with_connectors();
+    let find = |query, pins, fp_pattern| -> Vec<String> {
+        search::find_compatible(
+            &conn,
+            CompatibleOpts {
+                pins,
+                fp_pattern,
+                query: Some(query),
+                limit: 10,
+                lib_filter: None,
+            },
+        )
+        .unwrap_or_else(|e| panic!("{query:?}: {e}"))
+        .into_iter()
+        .map(|r| r.name)
+        .collect()
+    };
+    // Punctuation, then a prefix, each narrowed by the other filters.
+    assert_eq!(find("pin-header", Some(4), None), ["Conn_01x04"]);
+    assert_eq!(find("HD447", Some(16), None), ["HD44780_16x2"]);
+    assert_eq!(find("HD447", None, Some("20x4")), ["HD44780_20x4"]);
+    // An exact name does not get around a filter it fails.
+    assert_eq!(find("barrel-jack", Some(3), None), ["Barrel_Jack"]);
+    assert!(find("barrel-jack", Some(2), None).is_empty());
+    assert!(find("--", Some(2), None).is_empty());
+}
+
+#[test]
 fn lib_filter_is_respected() {
     let conn = common::fixture_db();
     let hits = search::find_compatible(

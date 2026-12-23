@@ -3,7 +3,10 @@
 //! `source = official`; generated symbols are searched in tokito-api and
 //! merged by the server.
 
-use rusqlite::Connection;
+use std::collections::HashSet;
+
+use rusqlite::{types::ToSql, Connection, Row};
+use unicode_normalization::char::is_combining_mark;
 
 use crate::{
     model::{Source, SymbolRef},
@@ -20,7 +23,7 @@ pub struct SearchOpts<'a> {
 /// pattern) with optional FTS5 keyword ranking.
 ///
 /// When `query` is `None`, results are ordered by `(pin_count, lib, name)`
-/// for determinism. When present, results are ranked by FTS5 BM25.
+/// for determinism. When present, results are ranked as in [`search`].
 pub struct CompatibleOpts<'a> {
     pub pins: Option<u32>,
     /// Matched as `%pattern%` against both `fp_filters` and `footprint`.
@@ -30,45 +33,207 @@ pub struct CompatibleOpts<'a> {
     pub lib_filter: Option<&'a str>,
 }
 
+/// Keyword search. A query written in FTS5 syntax (see [`has_fts5_syntax`])
+/// reaches FTS5 untouched and ranks by BM25. Any other text is a plain query
+/// and ranks as described on [`plain_search`].
 pub fn search(conn: &Connection, opts: SearchOpts<'_>) -> Result<Vec<SymbolRef>> {
-    // FTS5 expects the query already shaped — we pass it through to allow
-    // boolean operators and column-scoped queries. Caller-level sanitisation
-    // is a future concern (rate-limited public endpoint).
-    let query = normalize_query(opts.query);
-    let sql = match opts.lib_filter {
-        Some(_) => SQL_WITH_LIB,
-        None => SQL_ANY_LIB,
+    let filters = Filters {
+        lib: opts.lib_filter,
+        ..Filters::default()
     };
-    let mut stmt = conn.prepare_cached(sql)?;
-    if let Some(lib) = opts.lib_filter {
-        run_match_query(&mut stmt, rusqlite::params![query, lib, opts.limit])
-    } else {
-        run_match_query(&mut stmt, rusqlite::params![query, opts.limit])
+    run_match_query(conn, opts.query, &filters, opts.limit)
+}
+
+pub fn find_compatible(conn: &Connection, opts: CompatibleOpts<'_>) -> Result<Vec<SymbolRef>> {
+    let filters = Filters {
+        pins: opts.pins,
+        fp_pattern: opts.fp_pattern,
+        lib: opts.lib_filter,
+    };
+    match opts.query {
+        Some(query) => run_match_query(conn, query, &filters, opts.limit),
+        None => Ok(select(
+            conn,
+            Rows::All,
+            &filters,
+            opts.limit.into(),
+            |_| true,
+        )?),
     }
 }
 
-/// Executes a prepared `... MATCH ?1 ...` statement and collects the rows.
-/// The SQL text at every call site is a fixed, trusted template — the only
-/// caller-controlled input is the `MATCH` argument bound into it — but the
-/// *rows* it reads back are not equally trusted: a corrupt catalog can fail
-/// to decode a column just as easily on a query that happens to hit FTS5 as
-/// on one that doesn't. So only a `rusqlite::Error` that is specifically
-/// FTS5/SQLite rejecting the query's *syntax* becomes
-/// [`Error::InvalidQuery`] (→ 400); everything else — a row-decode failure,
-/// corruption, I/O, whatever — stays a generic internal fault (→ 500), the
-/// same as it would for a query that never touched `MATCH` at all. See
-/// [`is_query_syntax_error`] (TokitoAI/tokito-mcp#106 review, round 2: an
-/// earlier version of this function mapped *every* error from this call —
-/// including row-decode failures on a corrupt `description` blob — to
-/// `InvalidQuery`, which both hid the internal fault from the server log
-/// and leaked the raw rusqlite message to the client).
-fn run_match_query<P: rusqlite::Params>(
-    stmt: &mut rusqlite::Statement<'_>,
-    params: P,
+/// Runs a keyword query. Only FTS5 rejecting the syntax of a caller-written
+/// query becomes [`Error::InvalidQuery`](crate::Error::InvalidQuery) (a 400).
+/// Any other failure, such as a corrupt row, stays an internal fault (a 500)
+/// that is logged and never shown to the client.
+fn run_match_query(
+    conn: &Connection,
+    query: &str,
+    filters: &Filters<'_>,
+    limit: u32,
 ) -> Result<Vec<SymbolRef>> {
-    stmt.query_map(params, row_to_ref)
-        .and_then(|rows| rows.collect::<std::result::Result<Vec<_>, _>>())
-        .map_err(query_error)
+    if has_fts5_syntax(query) {
+        select(conn, Rows::Fts5(query), filters, limit.into(), |_| true).map_err(query_error)
+    } else {
+        Ok(plain_search(conn, query, filters, limit)?)
+    }
+}
+
+/// Searches for the words of a plain query, in three tiers:
+///
+/// 1. symbols whose whole name is the query, ignoring case and separators;
+/// 2. symbols containing every term as a whole token, best BM25 first;
+/// 3. if those leave room under `limit`, symbols containing every term as a
+///    token prefix, best BM25 first.
+///
+/// A query with no terms in it (`_`, `--`) matches nothing.
+fn plain_search(
+    conn: &Connection,
+    query: &str,
+    filters: &Filters<'_>,
+    limit: u32,
+) -> rusqlite::Result<Vec<SymbolRef>> {
+    let terms = split_terms(query);
+    if terms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let limit_rows = limit as usize;
+
+    let name = NameQuery::new(&terms);
+    let mut rows = select(
+        conn,
+        Rows::Plain(&name.candidates),
+        filters,
+        NO_LIMIT,
+        |n| name.keys.contains(&name_key(n)),
+    )?;
+    // `+3.3V` and `-3.3V` share a key: the one spelled as typed goes first.
+    let typed = query.trim().to_lowercase();
+    rows.sort_by_cached_key(|row| row.name.to_lowercase() != typed);
+    let named = rows.len();
+
+    let mut seen: HashSet<(String, String)> = rows.iter().map(row_key).collect();
+    for prefix in [false, true] {
+        // One-character terms stay exact in the prefix tier (see `match_all`),
+        // so without a longer term it would only repeat the token tier.
+        let repeats = prefix && !terms.iter().any(|term| takes_prefix(term));
+        if repeats || rows.len() >= limit_rows {
+            break;
+        }
+        let expr = match_all(&terms, prefix);
+        let tier = select(conn, Rows::Plain(&expr), filters, limit.into(), |_| true)?;
+        rows.extend(tier.into_iter().filter(|row| seen.insert(row_key(row))));
+    }
+    rows.truncate(limit_rows);
+    order_scores(&mut rows, named);
+    Ok(rows)
+}
+
+fn row_key(row: &SymbolRef) -> (String, String) {
+    (row.lib.clone(), row.name.clone())
+}
+
+/// Makes `score` agree with the row order. Each tier is scored by its own
+/// BM25 query, so a row can score better than one from the tier above it.
+/// The `named` rows at the front take the best score that follows them; every
+/// later row scores no better than the row before it.
+fn order_scores(rows: &mut [SymbolRef], named: usize) {
+    for i in (1..rows.len().min(named + 1)).rev() {
+        rows[i - 1].score = rows[i - 1].score.min(rows[i].score);
+    }
+    for i in 1..rows.len() {
+        rows[i].score = rows[i].score.max(rows[i - 1].score);
+    }
+}
+
+/// Splits text where the index's `unicode61` tokenizer does: at everything
+/// that is not a letter, a number or a mark on one of those.
+fn split_terms(query: &str) -> Vec<&str> {
+    query
+        .split(|c: char| !c.is_alphanumeric() && !is_combining_mark(c))
+        .filter(|term| term.contains(char::is_alphanumeric))
+        .collect()
+}
+
+/// An FTS5 expression matching rows that contain every term, in any column
+/// and order. A row/column count matches its zero-padded form too: KiCad pads
+/// connector names (`Conn_01x02`) but not displays (`HD44780_16x2`), and
+/// people type either.
+///
+/// With `prefix`, a term also matches tokens that start with it. A single
+/// character starts too many tokens to say anything, so it stays exact.
+fn match_all(terms: &[&str], prefix: bool) -> String {
+    let mut seen = HashSet::new();
+    let (mut words, mut groups) = (Vec::new(), Vec::new());
+    for term in terms {
+        if !seen.insert(term.to_lowercase()) {
+            continue;
+        }
+        let star = if prefix && takes_prefix(term) {
+            "*"
+        } else {
+            ""
+        };
+        match padded_row_col(term) {
+            Some(padded) if padded != *term => {
+                groups.push(format!(
+                    "({}{star} OR {}{star})",
+                    quote(term),
+                    quote(&padded)
+                ));
+            }
+            _ => words.push(format!("{}{star}", quote(term))),
+        }
+    }
+    // Juxtaposed strings rather than `AND`: FTS5 then ignores a string its
+    // tokenizer finds no token in. Its grammar needs `AND` next to a group.
+    if !words.is_empty() {
+        groups.insert(0, words.join(" "));
+    }
+    groups.join(" AND ")
+}
+
+fn takes_prefix(term: &str) -> bool {
+    term.chars().nth(1).is_some()
+}
+
+/// An FTS5 string, which FTS5 tokenizes but never parses. Terms cannot
+/// contain a quote: [`split_terms`] splits on it.
+fn quote(text: &str) -> String {
+    format!("\"{text}\"")
+}
+
+/// Finds symbols by whole name through the FTS index, which avoids a scan.
+struct NameQuery {
+    /// FTS5 expression for names that begin with the query.
+    candidates: String,
+    /// The [`name_key`]s that count as the name asked for.
+    keys: [String; 2],
+}
+
+impl NameQuery {
+    fn new(terms: &[&str]) -> Self {
+        let padded: Vec<String> = terms
+            .iter()
+            .map(|term| padded_row_col(term).unwrap_or_else(|| term.to_string()))
+            .collect();
+        // As typed, zero-padded, and as one word (`LM-358` for `LM358`).
+        let mut spellings = vec![terms.join(" "), padded.join(" "), terms.concat()];
+        spellings.dedup();
+        let starts: Vec<String> = spellings
+            .iter()
+            .map(|name| format!("^{}", quote(name)))
+            .collect();
+        Self {
+            candidates: format!("name : ({})", starts.join(" OR ")),
+            keys: [name_key(&terms.concat()), name_key(&padded.concat())],
+        }
+    }
+}
+
+/// A name without case or separators.
+fn name_key(name: &str) -> String {
+    split_terms(name).concat().to_lowercase()
 }
 
 /// Classifies an error from executing a `MATCH` statement: a query-syntax
@@ -86,7 +251,7 @@ fn query_error(e: rusqlite::Error) -> crate::Error {
 /// column filter, unbalanced quotes, a bare `AND`/`OR`/`NOT` with no
 /// operand, ...) — narrowly, by primary SQLite result code, not by message
 /// text (version-dependent and free-form) or by "any error from this call
-/// site" (too broad — see the doc comment on [`run_match_query`]).
+/// site" (too broad: a corrupt row must stay a 500).
 ///
 /// SQLite reports every one of these as a generic `SQLITE_ERROR`, which
 /// rusqlite classifies as `ErrorCode::Unknown` (it has no dedicated variant
@@ -115,101 +280,36 @@ fn is_query_syntax_error(e: &rusqlite::Error) -> bool {
     )
 }
 
-/// Reshapes a raw user query into one that means what the caller intended
-/// once it reaches FTS5 `MATCH`. Runs ahead of every FTS5 `MATCH`, so
-/// `search_symbols`, `find_compatible`, and the REST `/v1/search` face all
-/// benefit — and are all equally exposed if this rewrite ever produces
-/// something FTS5 can't parse, which is why bullet 0 below exists.
-///
-/// 0. **Syntax passthrough (TokitoAI/tokito-mcp#106 review).** A query that
-///    already carries FTS5 query-grammar markers — a column filter
-///    (`fp_filters:Connector*`), a quoted phrase, `(`/`)` grouping (also
-///    used by `NEAR(...)`), a prefix wildcard (`*`), or a standalone
-///    `AND`/`OR`/`NOT`/`NEAR` operator token — is passed through completely
-///    unmodified. Two reasons: rewriting risks turning a well-formed query
-///    into a malformed one (desugaring `AND_gate` below would resurrect
-///    `AND` as a real operator with no left operand; desugaring
-///    `fp_filters:Connector*` would split the column name into a bareword
-///    `fp` plus a bogus `filters:` reference), and a caller who already
-///    knows FTS5 syntax should get exactly their pre-#105 behavior back.
-/// 1. **Underscore desugaring.** FTS5's query grammar treats a
-///    punctuation-free run of characters (a "bareword") as a single term —
-///    but if *tokenizing* that bareword produces more than one token (which
-///    underscores do, since `unicode61` treats `_` as a separator), FTS5
-///    silently reinterprets it as an implicit **phrase**: the sub-tokens
-///    must appear immediately adjacent, in that order, in a single column.
-///    A copy-pasted symbol-style query like `Pin_Header_1x02` becomes the
-///    phrase `pin` → `header` → `1x02`, which can never match a row whose
-///    "pin header" synonym lives in `keywords` and whose `01x02` lives in
-///    `name` — different columns can't be phrase-adjacent. Splitting on `_`
-///    and joining the pieces with explicit `AND` instead turns that into
-///    three independent terms — exactly what a name-shaped query is
-///    supposed to mean. (Terms are joined with an explicit `AND` rather
-///    than left space-separated because bullet 2 below can turn a term into
-///    a parenthesized `(a OR b)` group, and FTS5's grammar rejects bare
-///    juxtaposition — `foo (a OR b) bar` — next to a group; only `foo AND
-///    (a OR b) AND bar` parses.)
-/// 2. **Row/column padding, both forms.** KiCad's generic connector
-///    families name pin counts with zero-padded two-digit numbers joined by
-///    `x` (`Conn_01x02`, `Screw_Terminal_02x05`), but people type the count
-///    without the padding (`1x02`, `2x5`). FTS5 `MATCH` is exact token
-///    equality, not prefix or fuzzy matching, so an unpadded query token
-///    never lines up with the indexed `01x02` token. But plenty of *other*
-///    real symbols index the count literally unpadded — character LCDs
-///    (`16x2`, `20x4`), keypad and LED matrices (`4x4`, `8x8`) — so
-///    unconditionally padding would silently lose those hits (review
-///    finding on the original #105 fix). A whole term shaped like `<1-2
-///    digits>x<1-2 digits>` is therefore rewritten to match *both* forms:
-///    `1x02` becomes `(1x02 OR 01x02)`. When the term is already padded
-///    (`01x02`), both forms are identical and it passes through unchanged.
-pub(crate) fn normalize_query(query: &str) -> String {
-    if has_fts5_syntax(query) {
-        return query.to_string();
-    }
-    let terms: Vec<String> = query
-        .replace('_', " ")
-        .split_whitespace()
-        .map(normalize_term)
-        .collect();
-    if terms.is_empty() {
-        // Desugaring can strip an already-degenerate query (e.g. a lone
-        // `_`, which `unicode61` tokenizes to nothing) down to pure
-        // whitespace. FTS5's grammar rejects an empty `MATCH` argument
-        // outright — but happily accepts the original underscore-only text
-        // as a zero-token query, so fall back to that rather than sending
-        // FTS5 something that can never parse.
-        return query.to_string();
-    }
-    terms.join(" AND ")
-}
+/// The columns of `symbol_fts`, the only names FTS5 accepts in a column filter.
+const FTS_COLUMNS: [&str; 4] = ["name", "description", "keywords", "fp_filters"];
 
-/// True when `query` contains an FTS5 query-grammar marker: a column-filter
-/// colon, a quote, parens (also covers `NEAR(...)`), a prefix-wildcard
-/// `*`, or a standalone `AND`/`OR`/`NOT`/`NEAR` operator token (checked
-/// case-sensitively and word-bounded — FTS5 only recognizes these as
-/// operators in exactly that form, per the grammar; splitting on any
-/// non-alphanumeric character also catches an operator hiding behind an
-/// underscore, e.g. `AND_gate`, since desugaring would otherwise resurrect
-/// it as a real operator).
+/// True when `query` is written in FTS5 syntax: it has a quote, a parenthesis,
+/// a `*`, a column filter, or `AND`/`OR`/`NOT`/`NEAR` as a word of its own
+/// (FTS5 operators are upper case). `AND-gate` and `NOT_gate` are plain text.
 fn has_fts5_syntax(query: &str) -> bool {
-    if query.contains([':', '"', '(', ')', '*']) {
-        return true;
-    }
-    query
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|word| matches!(word, "AND" | "OR" | "NOT" | "NEAR"))
+    query.contains(['"', '(', ')', '*'])
+        || has_column_filter(query)
+        || query
+            .split(is_fts5_space)
+            .any(|word| matches!(word, "AND" | "OR" | "NOT" | "NEAR"))
 }
 
-/// Normalizes one whitespace-delimited term. A term shaped exactly like a
-/// KiCad row/column count (`<1-2 digits>x<1-2 digits>`, matched in full —
-/// not as a substring, so `R1x02` and `100x200` pass through untouched) is
-/// rewritten to an FTS5 OR-group matching both the as-typed and the
-/// zero-padded form; anything else is returned unchanged.
-fn normalize_term(term: &str) -> String {
-    match padded_row_col(term) {
-        Some(padded) if padded != term => format!("({term} OR {padded})"),
-        _ => term.to_string(),
-    }
+/// A colon is a column filter only after a column of the index or a `{...}`
+/// column list. Otherwise it is punctuation, as in a `1:4` ratio or a
+/// `Device:R` symbol id, which FTS5 would reject as an unknown column.
+fn has_column_filter(query: &str) -> bool {
+    query.match_indices(':').any(|(colon, _)| {
+        let before = query[..colon].trim_end_matches(is_fts5_space);
+        let word = before
+            .rsplit(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or_default();
+        before.ends_with('}') || FTS_COLUMNS.iter().any(|c| c.eq_ignore_ascii_case(word))
+    })
+}
+
+fn is_fts5_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
 /// Parses `term` as a whole `<1-2 digits>x<1-2 digits>` row/column token and
@@ -255,8 +355,8 @@ fn match_row_col(chars: &[char]) -> Option<(String, usize)> {
 }
 
 #[cfg(test)]
-mod normalize_tests {
-    use super::{has_fts5_syntax, normalize_query, padded_row_col};
+mod plain_query_tests {
+    use super::{has_fts5_syntax, match_all, padded_row_col, split_terms};
 
     // --- padded_row_col: the row/col pattern matcher ---
 
@@ -293,120 +393,78 @@ mod normalize_tests {
     // --- has_fts5_syntax: the passthrough detector ---
 
     #[test]
-    fn detects_syntax_markers() {
+    fn detects_fts5_syntax() {
         for q in [
             "fp_filters:Connector*",
+            "name:LM358",
+            "Name : LM358",
+            "opamp -description:dual",
+            "{name keywords}:LM358",
             "he\"llo",
             "(pin OR header)",
             "NEAR(pin header)",
             "1x02*",
-        ] {
-            assert!(
-                has_fts5_syntax(q),
-                "{q:?} should be detected as FTS5 syntax"
-            );
-        }
-    }
-
-    #[test]
-    fn detects_standalone_boolean_operators_even_behind_an_underscore() {
-        for q in [
-            "AND_gate",
-            "OR_gate",
-            "NOT_gate",
             "foo AND bar",
+            "foo\tNOT\nbar",
+            "AND gate",
             "NEAR thing",
         ] {
-            assert!(
-                has_fts5_syntax(q),
-                "{q:?} should be detected as FTS5 syntax"
-            );
+            assert!(has_fts5_syntax(q), "{q:?} is FTS5 syntax");
         }
     }
 
     #[test]
-    fn plain_queries_are_not_flagged_as_syntax() {
+    fn ordinary_text_is_not_fts5_syntax() {
         for q in [
             "resistor",
-            "1x02",
             "Pin_Header_1x02",
-            "header 2 pin",
             "_",
-            "__",
-        ] {
-            assert!(!has_fts5_syntax(q), "{q:?} should not be flagged");
-        }
-    }
-
-    // --- normalize_query: the full pipeline ---
-
-    #[test]
-    fn desugars_underscores_and_and_joins() {
-        // `Pin_Header_1x02` must become independent AND'd terms, not an
-        // implicit phrase FTS5 can never satisfy across columns.
-        assert_eq!(
-            normalize_query("Pin_Header_1x02"),
-            "Pin AND Header AND (1x02 OR 01x02)"
-        );
-        assert_eq!(normalize_query("Conn_01x02"), "Conn AND 01x02");
-    }
-
-    #[test]
-    fn pads_both_forms_via_or_group() {
-        assert_eq!(normalize_query("1x02"), "(1x02 OR 01x02)");
-        assert_eq!(
-            normalize_query("header 2x5 jumper"),
-            "header AND (2x5 OR 02x05) AND jumper"
-        );
-    }
-
-    #[test]
-    fn already_padded_query_has_no_or_group() {
-        assert_eq!(
-            normalize_query("header 01x02 jumper"),
-            "header AND 01x02 AND jumper"
-        );
-    }
-
-    // --- TokitoAI/tokito-mcp#106 review: hostile-input hardening ---
-    //
-    // Every query below must come back from `normalize_query` still valid
-    // FTS5 syntax — a query that already means something in FTS5 grammar
-    // must be passed straight through unmodified (bullet 0 of the doc
-    // comment), never rewritten into something FTS5 can't parse.
-
-    #[test]
-    fn syntax_bearing_queries_pass_through_unmodified() {
-        for q in [
-            "fp_filters:Connector*",
+            "USB-C",
+            "1/4W",
+            "+3.3V",
+            "1:4",
+            "Device:R",
+            "my_name:x",
             "AND_gate",
-            "OR_gate",
-            "NOT_gate",
-            "he\"llo",
-            "unterminated \"quote",
-            "(pin OR header)",
-            "NEAR(pin header)",
+            "AND-gate",
+            "nand or nor",
+            "コネクタ",
         ] {
-            assert_eq!(normalize_query(q), q, "{q:?} must be passed through as-is");
+            assert!(!has_fts5_syntax(q), "{q:?} is plain text");
         }
     }
 
+    // --- plain queries: terms and the FTS5 expression built from them ---
+
     #[test]
-    fn underscore_only_query_falls_back_to_the_original_text() {
-        // Desugaring "_" alone collapses to pure whitespace, which FTS5's
-        // grammar rejects outright — but the original text, sent unmodified,
-        // is a query FTS5 happily parses as zero tokens (0 rows, no error).
-        // The empty-after-normalization check must catch this and fall back
-        // rather than forwarding whitespace.
-        assert_eq!(normalize_query("_"), "_");
-        assert_eq!(normalize_query("__"), "__");
+    fn splits_where_the_index_tokenizer_does() {
+        assert_eq!(split_terms("USB-C"), ["USB", "C"]);
+        assert_eq!(
+            split_terms("Pin_Header 3.3V,1/4W"),
+            ["Pin", "Header", "3", "3V", "1", "4W"]
+        );
+        assert_eq!(
+            split_terms("re\u{301}sistance 10µF"),
+            ["re\u{301}sistance", "10µF"]
+        );
+        assert!(split_terms(" _-./\u{301}\0").is_empty());
     }
 
     #[test]
-    fn unicode_query_is_not_flagged_as_syntax_and_survives_normalization() {
-        let q = "コネクタ";
-        assert!(!has_fts5_syntax(q));
-        assert_eq!(normalize_query(q), q);
+    fn row_col_terms_match_both_forms() {
+        assert_eq!(
+            match_all(&["header", "2x5", "jumper", "Header"], false),
+            r#""header" "jumper" AND ("2x5" OR "02x05")"#
+        );
+        assert_eq!(match_all(&["01x02"], false), r#""01x02""#);
+    }
+
+    #[test]
+    fn prefixes_every_term_but_single_characters() {
+        assert_eq!(
+            match_all(&["USB", "C", "1x4"], true),
+            r#""USB"* "C" AND ("1x4"* OR "01x04"*)"#
+        );
     }
 }
 
@@ -495,7 +553,7 @@ mod query_error_tests {
     }
 }
 
-fn row_to_ref(r: &rusqlite::Row<'_>) -> rusqlite::Result<SymbolRef> {
+fn row_to_ref(r: &Row<'_>) -> rusqlite::Result<SymbolRef> {
     Ok(SymbolRef {
         lib: r.get(0)?,
         name: r.get(1)?,
@@ -508,86 +566,97 @@ fn row_to_ref(r: &rusqlite::Row<'_>) -> rusqlite::Result<SymbolRef> {
     })
 }
 
-const SQL_ANY_LIB: &str = r#"
-SELECT l.name AS lib, s.name, s.ref_des, s.description, s.keywords,
-       s.pin_count, bm25(symbol_fts) AS score
-  FROM symbol_fts
-  JOIN symbol s ON s.id = symbol_fts.rowid
-  JOIN lib    l ON l.id = s.lib_id
- WHERE symbol_fts MATCH ?1
- ORDER BY score LIMIT ?2
-"#;
+/// Structured conditions that narrow any search.
+#[derive(Default)]
+struct Filters<'a> {
+    pins: Option<u32>,
+    fp_pattern: Option<&'a str>,
+    lib: Option<&'a str>,
+}
 
-const SQL_WITH_LIB: &str = r#"
-SELECT l.name AS lib, s.name, s.ref_des, s.description, s.keywords,
-       s.pin_count, bm25(symbol_fts) AS score
-  FROM symbol_fts
-  JOIN symbol s ON s.id = symbol_fts.rowid
-  JOIN lib    l ON l.id = s.lib_id
- WHERE symbol_fts MATCH ?1 AND l.name = ?2
- ORDER BY score LIMIT ?3
-"#;
+/// Which rows to read, and in what order.
+enum Rows<'a> {
+    /// Every symbol, by pin count, library and name.
+    All,
+    /// Matches for a caller-written FTS5 query, by BM25.
+    Fts5(&'a str),
+    /// Matches for an expression built from a plain query, by weighted BM25.
+    Plain(&'a str),
+}
 
-pub fn find_compatible(conn: &Connection, opts: CompatibleOpts<'_>) -> Result<Vec<SymbolRef>> {
-    // Bind parameters in a stable order regardless of which filters are set.
-    // find_compatible searches only the official `symbol` catalog.
-    let mut sql =
-        String::from("SELECT l.name, s.name, s.ref_des, s.description, s.keywords, s.pin_count, ");
-    if opts.query.is_some() {
-        sql.push_str("bm25(symbol_fts) AS score FROM symbol_fts ");
-        sql.push_str("JOIN symbol s ON s.id = symbol_fts.rowid ");
-        sql.push_str("JOIN lib l ON l.id = s.lib_id WHERE symbol_fts MATCH ?1 ");
-    } else {
-        sql.push_str("0.0 AS score FROM symbol s ");
-        sql.push_str("JOIN lib l ON l.id = s.lib_id WHERE 1=1 ");
-    }
+/// SQLite reads a negative `LIMIT` as no limit.
+const NO_LIMIT: i64 = -1;
 
-    let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-    if let Some(q) = opts.query {
-        params.push(Box::new(normalize_query(q)));
+/// Reads up to `limit` rows, keeping those whose name passes `keep`.
+fn select(
+    conn: &Connection,
+    rows: Rows<'_>,
+    filters: &Filters<'_>,
+    limit: i64,
+    keep: impl Fn(&str) -> bool,
+) -> rusqlite::Result<Vec<SymbolRef>> {
+    let (score, from, order, expr) = match rows {
+        Rows::All => (
+            "0.0",
+            "symbol s JOIN lib l ON l.id = s.lib_id WHERE 1=1",
+            "s.pin_count, l.name, s.name",
+            None,
+        ),
+        Rows::Fts5(expr) => (
+            "bm25(symbol_fts)",
+            "symbol_fts JOIN symbol s ON s.id = symbol_fts.rowid \
+             JOIN lib l ON l.id = s.lib_id WHERE symbol_fts MATCH ?",
+            "score",
+            Some(expr),
+        ),
+        // Weights follow the column order in schema.sql: a hit in the name
+        // counts most, then keywords, then the description. Sorting on `rank`
+        // lets FTS5 sort by itself, and CROSS JOIN keeps it the outer loop, so
+        // symbols are read only until `limit` is reached.
+        Rows::Plain(expr) => (
+            "symbol_fts.rank",
+            "symbol_fts CROSS JOIN symbol s ON s.id = symbol_fts.rowid \
+             CROSS JOIN lib l ON l.id = s.lib_id WHERE symbol_fts MATCH ? \
+             AND symbol_fts.rank MATCH 'bm25(10.0, 2.0, 4.0, 1.0)'",
+            "symbol_fts.rank",
+            Some(expr),
+        ),
+    };
+    let mut sql = format!(
+        "SELECT l.name, s.name, s.ref_des, s.description, s.keywords, s.pin_count, \
+         {score} AS score FROM {from}"
+    );
+    let mut params: Vec<Box<dyn ToSql>> = Vec::new();
+    if let Some(expr) = expr {
+        params.push(Box::new(expr.to_string()));
     }
-    if let Some(p) = opts.pins {
-        sql.push_str(&format!("AND s.pin_count = ?{} ", params.len() + 1));
-        params.push(Box::new(p as i64));
+    if let Some(pins) = filters.pins {
+        sql.push_str(" AND s.pin_count = ?");
+        params.push(Box::new(pins));
     }
-    if let Some(pat) = opts.fp_pattern {
-        // `pat` is a literal substring, not a LIKE pattern: escape `%`, `_` (and
-        // the escape char itself) so they match literally rather than as
-        // wildcards, and declare the escape char with `ESCAPE '\'`.
-        sql.push_str(&format!(
-            "AND (s.fp_filters LIKE ?{n} ESCAPE '\\' OR s.footprint LIKE ?{n} ESCAPE '\\') ",
-            n = params.len() + 1
-        ));
-        params.push(Box::new(format!("%{}%", escape_like(pat))));
+    if let Some(pattern) = filters.fp_pattern {
+        // A literal substring, so LIKE's own wildcards are escaped.
+        sql.push_str(" AND (s.fp_filters LIKE ? ESCAPE '\\' OR s.footprint LIKE ? ESCAPE '\\')");
+        let pattern = format!("%{}%", escape_like(pattern));
+        params.push(Box::new(pattern.clone()));
+        params.push(Box::new(pattern));
     }
-    if let Some(lib) = opts.lib_filter {
-        sql.push_str(&format!("AND l.name = ?{} ", params.len() + 1));
+    if let Some(lib) = filters.lib {
+        sql.push_str(" AND l.name = ?");
         params.push(Box::new(lib.to_string()));
     }
+    sql.push_str(&format!(" ORDER BY {order} LIMIT ?"));
+    params.push(Box::new(limit));
 
-    sql.push_str(if opts.query.is_some() {
-        "ORDER BY score "
-    } else {
-        "ORDER BY s.pin_count, l.name, s.name "
-    });
-    sql.push_str(&format!("LIMIT ?{}", params.len() + 1));
-    params.push(Box::new(opts.limit as i64));
-
-    let mut stmt = conn.prepare(&sql)?;
-    let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
-    let query_map_result = stmt
-        .query_map(rusqlite::params_from_iter(param_refs), row_to_ref)
-        .and_then(|rows| rows.collect::<std::result::Result<Vec<_>, _>>());
-    // Only the `query.is_some()` branch touches `symbol_fts MATCH`, so only
-    // that branch's failures can even possibly be FTS5 rejecting caller
-    // syntax — `query_error` still narrows further by result code, so a
-    // row-decode failure on this same branch stays a 500 rather than
-    // silently becoming a 400 — see `run_match_query`'s doc comment.
-    if opts.query.is_some() {
-        query_map_result.map_err(query_error)
-    } else {
-        Ok(query_map_result?)
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut found = stmt.query(rusqlite::params_from_iter(params))?;
+    let mut refs = Vec::new();
+    while let Some(row) = found.next()? {
+        if keep(&row.get::<_, String>(1)?) {
+            refs.push(row_to_ref(row)?);
+        }
     }
+    Ok(refs)
 }
 
 /// Escape SQL `LIKE` metacharacters so a user-supplied substring matches

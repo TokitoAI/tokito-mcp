@@ -81,7 +81,7 @@ fn fts_returns_resistor_for_keyword_match() {
 //      implicit *phrase* (adjacent, same column) rather than an AND of
 //      independent terms — impossible to satisfy across the `name` and
 //      `keywords` columns.
-// See `crates/symbols/src/search.rs::normalize_query` and
+// See `crates/symbols/src/search.rs::match_all` and
 // `crates/pack/src/emit.rs::enrich_keywords` for the fixes.
 
 fn hit_names(hits: &[tokito_symbols::model::SymbolRef]) -> Vec<String> {
@@ -241,7 +241,7 @@ fn find_compatible_also_benefits_from_query_normalization() {
 // Character LCDs, keypad matrices, and LED matrices are real symbols named
 // with a row/column-shaped count that KiCad does *not* zero-pad — unlike
 // the generic connector family. Padding "16x2" to "16x02" unconditionally
-// would silently return zero hits for all of these; `normalize_query` must
+// would silently return zero hits for all of these; `match_all` must
 // match both the as-typed and padded forms.
 
 #[test]
@@ -360,6 +360,213 @@ fn row_decode_failure_is_a_generic_sql_error_not_invalid_query() {
         matches!(err, tokito_symbols::Error::Sql(_)),
         "row-decode failure must stay Error::Sql, got {err:?}"
     );
+}
+
+// --- TokitoAI/tokito-mcp#152: finding parts the way people type them ---
+
+/// A catalog of `(lib, name, description, keywords)` rows.
+fn catalog(rows: &[(&str, &str, &str, &str)]) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(tokito_symbols::SCHEMA_SQL).unwrap();
+    for (lib, name, description, keywords) in rows {
+        conn.execute("INSERT OR IGNORE INTO lib(name) VALUES(?1)", [lib])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO symbol(lib_id, name, description, keywords)
+             SELECT id, ?2, ?3, ?4 FROM lib WHERE name = ?1",
+            [lib, name, description, keywords],
+        )
+        .unwrap();
+    }
+    conn
+}
+
+fn parts() -> rusqlite::Connection {
+    catalog(&[
+        ("Timer", "NE555P", "Precision timer, PDIP-8", "single timer"),
+        ("Timer", "NE556", "Dual precision timer", "dual timer"),
+        ("Connector", "USB_A", "USB Type A connector", "usb c"),
+        ("Connector", "USB_C_Plug", "USB Type-C plug", "usb"),
+        ("Interface_UART", "MAX485E", "RS-485 transceiver", ""),
+        ("Interface_UART", "MAX232", "RS-232 transceiver", ""),
+        ("MCU", "STM32F103C8T6-TR", "Cortex-M3 MCU", "arm"),
+        ("MCU", "STM32F103C8T6", "Cortex-M3 MCU, tray", "arm"),
+        ("power", "+3V3", "Power symbol, 3.3V 3.3V rail", ""),
+        ("power", "-3.3V", "Power symbol", ""),
+        ("power", "+3.3V", "Power symbol", ""),
+        ("Device", "R_Shunt", "Shunt, 1/4W", ""),
+        ("Device", "R_Power", "Shunt, 4W", ""),
+        ("Transformer", "TR1", "Pulse transformer 1:4", ""),
+        ("Kit", "Header_Kit", "01x02 01x02 01x02", ""),
+        ("Conn", "Conn_01x02_Pin", "Header", "pin header"),
+        (
+            "Conn",
+            "Conn_01x02",
+            "Header, single row, straight, black",
+            "",
+        ),
+        ("Amp", "LM358_DFN", "LM358 op amp", "LM358 LM358"),
+        (
+            "Amp",
+            "LM358",
+            "Dual op amp in a much longer description",
+            "",
+        ),
+        ("Logic", "SN7408", "Quad AND gate", ""),
+    ])
+}
+
+fn found(conn: &rusqlite::Connection, query: &str, limit: u32) -> Vec<String> {
+    let hits = search::search(
+        conn,
+        search::SearchOpts {
+            query,
+            limit,
+            lib_filter: None,
+        },
+    )
+    .unwrap_or_else(|e| panic!("{query:?}: {e}"));
+    assert!(
+        hits.windows(2).all(|w| w[0].score <= w[1].score),
+        "{query:?}: scores disagree with the order: {hits:?}"
+    );
+    hit_names(&hits)
+}
+
+#[test]
+fn relevance_table() {
+    let conn = parts();
+    let cases = [
+        // A part number without its suffix.
+        ("NE555", Some("Timer:NE555P")),
+        ("ne555", Some("Timer:NE555P")),
+        // Punctuation separates terms.
+        ("USB-C", Some("Connector:USB_C_Plug")),
+        ("RS-485", Some("Interface_UART:MAX485E")),
+        ("STM32F103C8T6-TR", Some("MCU:STM32F103C8T6-TR")),
+        ("1/4W", Some("Device:R_Shunt")),
+        ("AND-gate", Some("Logic:SN7408")),
+        // A colon that is not a column filter.
+        ("1:4", Some("Transformer:TR1")),
+        // The name as typed beats one that differs in a separator.
+        ("3.3V", Some("power:-3.3V")),
+        ("+3.3V", Some("power:+3.3V")),
+        // A name hit beats repeated description hits.
+        ("1x02", Some("Conn:Conn_01x02_Pin")),
+        // An exact name beats a better BM25 score, however it is separated.
+        ("LM358", Some("Amp:LM358")),
+        ("lm-358", Some("Amp:LM358")),
+        ("Conn 1x02", Some("Conn:Conn_01x02")),
+        // Nothing to search for.
+        ("_", None),
+        (" -./+ ", None),
+    ];
+    for (query, top) in cases {
+        let names = found(&conn, query, 10);
+        assert_eq!(
+            names.first().map(String::as_str),
+            top,
+            "{query:?}: {names:?}"
+        );
+    }
+}
+
+#[test]
+fn prefix_matches_only_fill_the_room_left_by_exact_ones() {
+    let conn = catalog(&[
+        ("A", "OPA2134PA", "", ""),
+        ("A", "OPA2134UA", "", ""),
+        (
+            "Z",
+            "Socket",
+            "A long description of a board carrying an OPA2134",
+            "",
+        ),
+        ("Z", "OPA2134", "", ""),
+    ]);
+    let all = found(&conn, "OPA2134", 10);
+    assert_eq!(all[..2], ["Z:OPA2134", "Z:Socket"]);
+    assert_eq!(all.len(), 4, "no row may repeat: {all:?}");
+    for limit in 1..=4 {
+        assert_eq!(
+            found(&conn, "OPA2134", limit),
+            all[..limit as usize],
+            "limit {limit}"
+        );
+    }
+}
+
+#[test]
+fn library_filter_applies_to_every_tier() {
+    let conn = catalog(&[
+        ("A", "OPA2134", "", ""),
+        ("A", "OPA2134UA", "", ""),
+        ("B", "OPA2134PA", "", ""),
+    ]);
+    let hits = search::search(
+        &conn,
+        search::SearchOpts {
+            query: "opa-2134",
+            limit: 10,
+            lib_filter: Some("A"),
+        },
+    )
+    .unwrap();
+    assert_eq!(hit_names(&hits), ["A:OPA2134"]);
+    let hits = search::search(
+        &conn,
+        search::SearchOpts {
+            query: "opa2134",
+            limit: 10,
+            lib_filter: Some("B"),
+        },
+    )
+    .unwrap();
+    assert_eq!(hit_names(&hits), ["B:OPA2134PA"]);
+}
+
+/// Queries in FTS5 syntax get FTS5's answer: no prefix matches are added, and
+/// neither the exact name nor the name column is favoured.
+#[test]
+fn fts5_syntax_keeps_its_meaning() {
+    let conn = parts();
+    assert!(found(&conn, "\"NE555\"", 10).is_empty());
+    assert!(found(&conn, "name:NE555", 10).is_empty());
+    assert_eq!(found(&conn, "NE555*", 10), ["Timer:NE555P"]);
+    assert_eq!(found(&conn, "\"LM358\"", 10)[0], "Amp:LM358_DFN");
+    assert_eq!(found(&conn, "timer NOT dual", 10), ["Timer:NE555P"]);
+    for query in ["he\"llo", "AND gate", "name:", "(pin", "nosuch:foo*"] {
+        let result = search::search(
+            &conn,
+            search::SearchOpts {
+                query,
+                limit: 10,
+                lib_filter: None,
+            },
+        );
+        assert!(
+            matches!(result, Err(tokito_symbols::Error::InvalidQuery(_))),
+            "{query:?}: {result:?}"
+        );
+    }
+}
+
+/// Every ASCII character, and some others, between and around two words.
+#[test]
+fn no_separator_breaks_a_plain_query() {
+    let conn = parts();
+    let others = ['\u{a0}', '\u{301}', '™', 'Ω', '²', 'Ⓐ', '–', '😀'];
+    for c in (0..128u8).map(char::from).chain(others) {
+        if ['"', '(', ')', '*'].contains(&c) {
+            continue; // FTS5 syntax
+        }
+        for query in [format!("{c}"), format!("RS{c}485"), format!("{c}RS 485{c}")] {
+            let names = found(&conn, &query, 10);
+            if c.is_ascii_punctuation() && query.len() > 1 {
+                assert_eq!(names, ["Interface_UART:MAX485E"], "{query:?}");
+            }
+        }
+    }
 }
 
 #[test]
