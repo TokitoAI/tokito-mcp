@@ -8,36 +8,38 @@ pub mod generated_api;
 mod landing;
 pub mod mcp;
 pub mod part_offer_query;
+pub mod pool;
 pub mod rest;
 pub mod state;
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::Router;
+use error::AppError;
 use state::AppState;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower::ServiceBuilder;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
 
-/// Caps on what the public service will accept. Picked deliberately tight so a
-/// single hostile client can't head-of-line every other request.
-///
-/// REST body limit is small because the largest legitimate REST body is a
-/// nonexistent thing — every endpoint is GET. The MCP envelope is JSON-RPC
-/// over POST so the cap needs headroom for batched tool calls.
-pub const REST_BODY_LIMIT_BYTES: usize = 64 * 1024;
-pub const MCP_BODY_LIMIT_BYTES: usize = 1024 * 1024;
+/// Largest request body either face accepts. Every REST endpoint is a GET and
+/// an MCP message is one small JSON-RPC call.
+pub const BODY_LIMIT_BYTES: usize = 64 * 1024;
 
 /// Wall-clock budget for any one request. SQLite read-only mmap queries are
 /// sub-millisecond; FTS5 on hostile input can spend seconds. 5s is generous
 /// without leaving room for a head-of-line attack.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Maximum requests in flight across the whole service. Higher than this and
-/// a slow query through the single Mutex<Connection> will queue requests
-/// indefinitely; better to return 503 fast and let the client retry/back off.
+/// Maximum requests in flight across REST and `/mcp` together. The next one is
+/// answered 503 at once, so a burst never waits without bound. `/v1/health` is
+/// not counted.
 pub const MAX_CONCURRENT_REQUESTS: usize = 64;
 
 /// Default cap on concurrent MCP sessions (see `ServerConfig::max_sessions`).
@@ -79,15 +81,16 @@ pub fn build_app(state: AppState) -> Router {
 
 /// Build the fully-assembled router with both REST and MCP faces.
 ///
-/// Concurrency and request size limits cover both faces. Exact model downloads
-/// have a separate bounded timeout to accommodate their pinned upstream fetch.
-/// The MCP service gets its own body limit because
-/// `nest_service` bypasses axum's `DefaultBodyLimit` and our outer REST limit
-/// is too tight for MCP envelopes. CORS is applied to the REST face only — the
-/// MCP service does its own `Origin` validation internally.
+/// The concurrency cap and the body limit cover both faces. Exact model
+/// downloads have a separate bounded timeout to accommodate their pinned
+/// upstream fetch. CORS is applied to the REST face only, outside the cap, so a
+/// browser can read a 503; the MCP service does its own `Origin` validation.
 pub fn build_app_with_config(state: AppState, cfg: ServerConfig) -> Router {
+    let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
+    // rmcp enforces `BODY_LIMIT_BYTES` itself on `/mcp` (see
+    // `mcp::build_mcp_service`), answering 413 with or without a declared length.
     let mcp_service = ServiceBuilder::new()
-        .layer(RequestBodyLimitLayer::new(MCP_BODY_LIMIT_BYTES))
+        .layer(middleware::from_fn_with_state(slots.clone(), limit))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             REQUEST_TIMEOUT,
@@ -108,7 +111,9 @@ pub fn build_app_with_config(state: AppState, cfg: ServerConfig) -> Router {
         .merge(rest::model_routes().layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(14),
-        )));
+        )))
+        .layer(RequestBodyLimitLayer::new(BODY_LIMIT_BYTES))
+        .layer(middleware::from_fn_with_state(slots, limit));
     if !cfg.allowed_origins.is_empty() {
         rest = rest.layer(cors_layer(&cfg.allowed_origins));
     }
@@ -117,10 +122,33 @@ pub fn build_app_with_config(state: AppState, cfg: ServerConfig) -> Router {
         .merge(rest)
         .merge(landing::routes())
         .nest_service("/mcp", mcp_service)
-        .layer(RequestBodyLimitLayer::new(REST_BODY_LIMIT_BYTES))
-        .layer(tower::limit::ConcurrencyLimitLayer::new(
-            MAX_CONCURRENT_REQUESTS,
-        ))
+}
+
+/// One of the `MAX_CONCURRENT_REQUESTS` slots, freed when the last copy drops.
+/// It rides in the request's extensions so that an MCP tool call, which runs
+/// after its response headers are sent, can keep it.
+#[derive(Clone)]
+pub(crate) struct Slot {
+    _permit: Arc<OwnedSemaphorePermit>,
+}
+
+/// Take one of the process-wide request slots, or answer 503.
+async fn limit(State(slots): State<Arc<Semaphore>>, mut request: Request, next: Next) -> Response {
+    // Docker's health check must answer however busy the server is.
+    if request.uri().path() == "/v1/health" {
+        return next.run(request).await;
+    }
+    let Ok(slot) = slots.try_acquire_owned() else {
+        return AppError::Overloaded.into_response();
+    };
+    // Freed at response headers, so no response body or event stream holds a slot; only a running tool call keeps its copy longer.
+    let slot = Slot {
+        _permit: Arc::new(slot),
+    };
+    request.extensions_mut().insert(slot.clone());
+    let response = next.run(request).await;
+    drop(slot);
+    response
 }
 
 /// CORS for the REST face. REST is read-only (GET), so we allow only GET and the

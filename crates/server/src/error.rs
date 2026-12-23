@@ -2,7 +2,7 @@
 //! turns into an HTTP response.
 
 use axum::{
-    http::StatusCode,
+    http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -25,6 +25,9 @@ pub enum AppError {
     /// reported as `not_found`: the part may well exist.
     #[error("generated catalog unavailable")]
     GeneratedUnavailable,
+    /// Every request slot is taken. See `MAX_CONCURRENT_REQUESTS`.
+    #[error("too many requests in flight; retry shortly")]
+    Overloaded,
 }
 
 #[derive(Serialize)]
@@ -66,6 +69,7 @@ impl IntoResponse for AppError {
             AppError::GeneratedUnavailable => {
                 (StatusCode::SERVICE_UNAVAILABLE, "generated_unavailable")
             }
+            AppError::Overloaded => (StatusCode::SERVICE_UNAVAILABLE, "overloaded"),
         };
         // Never leak internal detail (raw rusqlite / postcard / io strings) to
         // clients: on 5xx, log the full error server-side and return a generic
@@ -86,6 +90,12 @@ impl IntoResponse for AppError {
         let body = Json(ErrBody {
             error: ErrInner { code, message },
         });
-        (status, body).into_response()
+        let mut response = (status, body).into_response();
+        if matches!(self, AppError::Overloaded) {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        }
+        response
     }
 }

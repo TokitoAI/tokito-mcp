@@ -1,9 +1,7 @@
 //! App state shared across handlers.
 //!
-//! The Connection lives behind a `std::sync::Mutex` because rusqlite's
-//! handle is `Send` (with bundled SQLite in serialized mode) but not `Sync`.
-//! Handlers move the conn into `spawn_blocking` so the tokio runtime
-//! isn't blocked on SQL.
+//! Handlers reach SQLite only through [`Pool::run`], which keeps queries off
+//! the async workers and lets them run side by side.
 //!
 //! The official catalog is the baked SQLite artifact. Generated symbols come
 //! from tokito-api on demand through [`GeneratedApi`]; without one configured
@@ -12,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use rusqlite::Connection;
 use serde::Serialize;
@@ -25,6 +23,7 @@ use tokito_symbols::{
 
 use crate::error::AppError;
 use crate::generated_api::{GeneratedApi, GeneratedStatus, GENERATED_LIB_PREFIX};
+use crate::pool::Pool;
 
 /// Reciprocal-rank-fusion constant, as in tokito-api's `fuse`.
 const RRF_K: f64 = 60.0;
@@ -33,7 +32,7 @@ pub const GENERATED_UNAVAILABLE: &str = "generated_unavailable";
 
 #[derive(Clone)]
 pub struct AppState {
-    pub conn: Arc<Mutex<Connection>>,
+    pub pool: Pool,
     pub resolver: tokito_symbols::resolver::Resolver,
     pub manifest: Arc<Manifest>,
     /// tokito-api's generated catalog, when configured.
@@ -66,10 +65,12 @@ pub enum ProvenanceKey {
 
 impl AppState {
     pub fn open(db_path: &Path, cache_capacity: u64) -> Result<Self, AppError> {
-        let conn = tokito_symbols::db::open_read_only(db_path)?;
-        let manifest = load_manifest(&conn);
+        let connections = (0..Pool::default_size())
+            .map(|_| tokito_symbols::db::open_read_only(db_path))
+            .collect::<Result<Vec<_>, _>>()?;
+        let manifest = load_manifest(&connections[0]);
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            pool: Pool::new(connections),
             resolver: tokito_symbols::resolver::Resolver::new(cache_capacity),
             manifest: Arc::new(manifest),
             generated: None,
@@ -104,12 +105,10 @@ impl AppState {
                 .is_none_or(|lib| lib.starts_with(GENERATED_LIB_PREFIX))
         });
         let official = {
-            let conn = self.conn.clone();
             let (query, lib) = (query.clone(), lib.clone());
-            tokio::task::spawn_blocking(move || {
-                let conn = conn.lock().unwrap_or_else(|p| p.into_inner());
+            self.pool.run(move |conn| {
                 tokito_symbols::search::search(
-                    &conn,
+                    conn,
                     tokito_symbols::search::SearchOpts {
                         query: &query,
                         limit,
@@ -166,13 +165,11 @@ impl AppState {
             };
             return found.ok_or(AppError::Symbols(SymErr::SymbolNotFound { lib, name }));
         }
-        let conn = self.conn.clone();
         let resolver = self.resolver.clone();
-        let resolved = tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|p| p.into_inner());
-            resolver.resolve(&conn, &lib, &name)
-        })
-        .await??;
+        let resolved = self
+            .pool
+            .run(move |conn| resolver.resolve(conn, &lib, &name))
+            .await??;
         Ok(resolved)
     }
 

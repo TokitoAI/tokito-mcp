@@ -1,7 +1,7 @@
 //! Test fixture for the server crate — builds an in-memory `symbols.sqlite`
 //! equivalent without invoking the packer, then wraps it in `AppState`.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use rusqlite::{params, Connection};
 use tokito_mcp_server::state::{AppState, Manifest};
@@ -10,27 +10,18 @@ use tokito_symbols::{
         Fill, Graphic, GraphicKind, Pin, PinElectrical, PinStyle, Point, Stroke, StrokeKind,
         SymbolBody, SymbolFlags, Unit,
     },
-    resolver::Resolver,
     BODY_FORMAT_POSTCARD_V1, CURRENT_SCHEMA_VERSION, SCHEMA_SQL,
 };
 
 #[allow(dead_code)]
 pub fn fixture_app_state() -> AppState {
-    let conn = build_fixture_conn();
-    let manifest = Manifest {
-        source_commit: "test-fixture".into(),
-        generator_version: "0.0.0".into(),
-        schema_version: CURRENT_SCHEMA_VERSION,
-        symbol_count: 3,
-        lib_count: 2,
-        generated_at: None,
-    };
-    AppState {
-        conn: Arc::new(Mutex::new(conn)),
-        resolver: Resolver::new(64),
-        manifest: Arc::new(manifest),
-        generated: None,
-    }
+    open_fixture("test-fixture", |_| {})
+}
+
+/// [`fixture_app_state`] after `mutate` has changed the catalog file.
+#[allow(dead_code)]
+pub fn fixture_app_state_with(mutate: impl FnOnce(&Connection)) -> AppState {
+    open_fixture("test-fixture", mutate)
 }
 
 /// Same as [`fixture_app_state`] but `Device:R`'s `description` column has
@@ -49,30 +40,38 @@ pub fn fixture_app_state() -> AppState {
 /// should get.
 #[allow(dead_code)]
 pub fn fixture_app_state_with_corrupt_description() -> AppState {
-    let conn = build_fixture_conn();
-    conn.execute(
-        "UPDATE symbol SET description = X'0011223344' WHERE name = 'R'",
-        [],
-    )
-    .unwrap();
-    let manifest = Manifest {
-        source_commit: "test-fixture-corrupt".into(),
+    open_fixture("test-fixture-corrupt", |conn| {
+        conn.execute(
+            "UPDATE symbol SET description = X'0011223344' WHERE name = 'R'",
+            [],
+        )
+        .unwrap();
+    })
+}
+
+/// Write the fixture to a file and open it the way the server does, so every
+/// pooled connection sees it.
+fn open_fixture(source_commit: &str, mutate: impl FnOnce(&Connection)) -> AppState {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("symbols.sqlite");
+    let conn = build_fixture_conn(&path);
+    mutate(&conn);
+    drop(conn);
+    // The open connections outlive the directory, which is removed here.
+    let mut state = AppState::open(&path, 64).unwrap();
+    state.manifest = Arc::new(Manifest {
+        source_commit: source_commit.into(),
         generator_version: "0.0.0".into(),
         schema_version: CURRENT_SCHEMA_VERSION,
         symbol_count: 3,
         lib_count: 2,
         generated_at: None,
-    };
-    AppState {
-        conn: Arc::new(Mutex::new(conn)),
-        resolver: Resolver::new(64),
-        manifest: Arc::new(manifest),
-        generated: None,
-    }
+    });
+    state
 }
 
-fn build_fixture_conn() -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
+fn build_fixture_conn(path: &std::path::Path) -> Connection {
+    let conn = Connection::open(path).unwrap();
     conn.execute_batch(SCHEMA_SQL).unwrap();
     conn.execute(
         "INSERT INTO meta(key,value) VALUES('schema_version', ?1)",
