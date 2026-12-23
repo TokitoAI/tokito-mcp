@@ -6,9 +6,24 @@ PRAGMA page_size = 8192;
 PRAGMA journal_mode = OFF;        -- read-only artifact at runtime; builder runs offline
 PRAGMA foreign_keys = ON;
 
+-- The pinned repositories the catalog is built from. `id` is priority order.
+-- `source` and `retired_symbol` are additive: artifacts built before them have
+-- neither table, and readers must check (see db.rs).
+CREATE TABLE IF NOT EXISTS source (
+    id                INTEGER PRIMARY KEY,
+    name              TEXT    NOT NULL UNIQUE,
+    repository        TEXT    NOT NULL,
+    revision          TEXT    NOT NULL CHECK(length(revision) = 40),
+    license           TEXT    NOT NULL,              -- SPDX expression
+    license_exception TEXT,                          -- text of the WITH exception
+    attribution       TEXT    NOT NULL,
+    retired           INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS lib (
-    id      INTEGER PRIMARY KEY,
-    name    TEXT NOT NULL UNIQUE
+    id        INTEGER PRIMARY KEY,
+    name      TEXT NOT NULL UNIQUE,
+    source_id INTEGER REFERENCES source(id)          -- NULL = origin unknown
 );
 
 CREATE TABLE IF NOT EXISTS symbol (
@@ -54,6 +69,27 @@ CREATE TRIGGER IF NOT EXISTS symbol_au AFTER UPDATE ON symbol BEGIN
     INSERT INTO symbol_fts(rowid, name, description, keywords, fp_filters)
     VALUES (new.id, new.name, new.description, new.keywords, new.fp_filters);
 END;
+
+-- Ids that only an older pin has. They resolve by exact id and appear nowhere
+-- else, so they live outside `symbol`: search, listings, counts and the FTS
+-- triggers never see them. Each row has its own body, because the current pin
+-- may have changed or dropped the symbol it used to extend.
+CREATE TABLE IF NOT EXISTS retired_symbol (
+    id              INTEGER PRIMARY KEY,
+    source_id       INTEGER NOT NULL REFERENCES source(id),
+    lib             TEXT    NOT NULL,
+    name            TEXT    NOT NULL,
+    ref_des         TEXT    NOT NULL,
+    description     TEXT    NOT NULL,
+    keywords        TEXT    NOT NULL,
+    fp_filters      TEXT    NOT NULL,
+    datasheet       TEXT    NOT NULL,
+    footprint       TEXT    NOT NULL,
+    root_name       TEXT,                            -- end of the old `extends` chain
+    body            BLOB    NOT NULL,
+    body_format     TEXT    NOT NULL,
+    UNIQUE(lib, name)
+);
 
 -- Capability (semantic) search — reserved for a future hosted sqlite-vec
 -- index. Not yet populated by the builder and read by no consumer today;

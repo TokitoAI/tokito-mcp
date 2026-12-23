@@ -66,6 +66,7 @@ fn open_fixture(source_commit: &str, mutate: impl FnOnce(&Connection)) -> AppSta
         symbol_count: 3,
         lib_count: 2,
         generated_at: None,
+        sources: vec![],
     });
     state
 }

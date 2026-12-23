@@ -20,7 +20,9 @@ pub const SCHEMA_SQL: &str = include_str!("schema.sql");
 /// generated-symbol tables. Generated symbols are now served by tokito-api
 /// and no reader ever required those tables (v1 artifacts never had them),
 /// so dropping them from the schema is not a breaking change: artifacts with
-/// or without them read identically.
+/// or without them read identically. The `source` and `retired_symbol` tables
+/// are additive in the same way: older readers never query them, and this
+/// build reads artifacts without them (no origin, no retired ids).
 pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// Oldest schema version this build still understands.

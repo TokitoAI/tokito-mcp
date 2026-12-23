@@ -1,12 +1,13 @@
-//! Build `symbols.sqlite` from a `Vec<Ingested>`.
+//! Build `symbols.sqlite` from an assembled [`Catalog`].
 //!
-//! Strategy: two passes inside one transaction.
-//!   1. INSERT every symbol with `parent_id = NULL`. For non-extending
+//! Strategy: passes inside one transaction.
+//!   1. INSERT every live symbol with `parent_id = NULL`. For non-extending
 //!      symbols, fill the `body` BLOB with a postcard-encoded `SymbolBody`.
 //!      For extending children, leave `body = NULL`.
 //!   2. UPDATE `parent_id` on each extending child by looking up the
 //!      `(lib_id, parent_name)` pair we already inserted.
 //!   3. Walk the chain to backfill `pin_count` on children from the root.
+//!   4. INSERT retired symbols, each with its own body, into their own table.
 
 use std::collections::HashMap;
 
@@ -16,10 +17,9 @@ use tokito_symbols::model::{
     PropPlacement, StrokeKind, SymbolBody, SymbolFlags, Unit,
 };
 
-use crate::{ingest::Ingested, kicad::*};
+use crate::{catalog::Catalog, kicad::*, sources::SourceSpec};
 
 #[derive(Debug, thiserror::Error)]
-#[allow(dead_code)] // DanglingExtends is reported via Stats today; reserved as an error variant.
 pub enum EmitError {
     #[error("sqlite: {0}")]
     Sql(#[from] rusqlite::Error),
@@ -31,41 +31,50 @@ pub enum EmitError {
         child_name: String,
         parent_name: String,
     },
-    #[error("symbols/io")]
-    Symbols(#[from] tokito_symbols::Error),
 }
 
+/// Counts of live symbols; retired ones are counted per source.
 pub struct Stats {
     pub lib_count: usize,
     pub symbol_count: usize,
     pub root_count: usize,
     pub extends_count: usize,
-    pub dangling_extends: Vec<(String, String, String)>,
 }
 
-pub fn build(conn: &mut Connection, items: Vec<Ingested>) -> Result<Stats, EmitError> {
-    let mut items = items;
-    // Deterministic insertion order: lib then name.
-    items.sort_by(|a, b| {
-        (a.lib.as_str(), a.symbol.name.as_str()).cmp(&(b.lib.as_str(), b.symbol.name.as_str()))
-    });
-
+pub fn build(
+    conn: &mut Connection,
+    sources: &[SourceSpec],
+    catalog: &Catalog,
+) -> Result<Stats, EmitError> {
+    let items = &catalog.live;
     let tx = conn.transaction()?;
+
+    for (index, s) in sources.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO source(id, name, repository, revision, license, license_exception, attribution, retired)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                source_id(index),
+                s.id,
+                s.repository,
+                s.commit,
+                s.license,
+                s.license_exception,
+                s.attribution,
+                s.retired
+            ],
+        )?;
+    }
 
     // --- libs ---
     let mut lib_ids: HashMap<String, i64> = HashMap::new();
-    for it in &items {
+    for (source, it) in items {
         if !lib_ids.contains_key(&it.lib) {
             tx.execute(
-                "INSERT OR IGNORE INTO lib(name) VALUES(?1)",
-                params![&it.lib],
+                "INSERT INTO lib(name, source_id) VALUES(?1, ?2)",
+                params![&it.lib, source_id(*source)],
             )?;
-            let id: i64 = tx.query_row(
-                "SELECT id FROM lib WHERE name = ?1",
-                params![&it.lib],
-                |r| r.get(0),
-            )?;
-            lib_ids.insert(it.lib.clone(), id);
+            lib_ids.insert(it.lib.clone(), tx.last_insert_rowid());
         }
     }
 
@@ -81,7 +90,7 @@ pub fn build(conn: &mut Connection, items: Vec<Ingested>) -> Result<Stats, EmitE
                 body, body_format
              ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?12)",
         )?;
-        for it in &items {
+        for (_, it) in items {
             let lib_id = lib_ids[&it.lib];
             let ps = &it.symbol;
             let props = &ps.properties;
@@ -103,7 +112,7 @@ pub fn build(conn: &mut Connection, items: Vec<Ingested>) -> Result<Stats, EmitE
                 lib_id,
                 &ps.name,
                 prop(props, "Reference"),
-                prop(props, "Description"),
+                description(props),
                 enrich_keywords(
                     &ps.name,
                     pin_count,
@@ -123,23 +132,22 @@ pub fn build(conn: &mut Connection, items: Vec<Ingested>) -> Result<Stats, EmitE
     }
 
     // --- pass 2: link parent_id ---
-    let mut dangling: Vec<(String, String, String)> = Vec::new();
     {
         let mut update = tx.prepare("UPDATE symbol SET parent_id = ?1 WHERE id = ?2")?;
-        for it in &items {
+        for (_, it) in items {
             let Some(parent_name) = &it.symbol.extends else {
                 continue;
             };
             let lib_id = lib_ids[&it.lib];
             let child_id = sym_ids[&(lib_id, it.symbol.name.clone())];
-            match sym_ids.get(&(lib_id, parent_name.clone())) {
-                Some(&parent_id) => {
-                    update.execute(params![parent_id, child_id])?;
+            let parent_id = sym_ids.get(&(lib_id, parent_name.clone())).ok_or_else(|| {
+                EmitError::DanglingExtends {
+                    child_lib: it.lib.clone(),
+                    child_name: it.symbol.name.clone(),
+                    parent_name: parent_name.clone(),
                 }
-                None => {
-                    dangling.push((it.lib.clone(), it.symbol.name.clone(), parent_name.clone()));
-                }
-            }
+            })?;
+            update.execute(params![parent_id, child_id])?;
         }
     }
 
@@ -158,6 +166,38 @@ pub fn build(conn: &mut Connection, items: Vec<Ingested>) -> Result<Stats, EmitE
         }
     }
 
+    // --- pass 4: retired symbols ---
+    {
+        let mut insert = tx.prepare(
+            "INSERT INTO retired_symbol(
+                source_id, lib, name, ref_des, description, keywords, fp_filters,
+                datasheet, footprint, root_name, body, body_format
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        )?;
+        for (source, retired) in &catalog.retired {
+            let symbol = &retired.item.symbol;
+            let props = &symbol.properties;
+            insert.execute(params![
+                source_id(*source),
+                &retired.item.lib,
+                &symbol.name,
+                prop(props, "Reference"),
+                description(props),
+                enrich_keywords(
+                    &symbol.name,
+                    retired.root().pins.len() as i64,
+                    prop_either(props, "ki_keywords", "keywords")
+                ),
+                prop_either(props, "ki_fp_filters", "fp_filters"),
+                prop(props, "Datasheet"),
+                prop(props, "Footprint"),
+                retired.root.as_ref().map(|root| &root.name),
+                postcard::to_stdvec(&build_body(retired.root()))?,
+                tokito_symbols::BODY_FORMAT_POSTCARD_V1,
+            ])?;
+        }
+    }
+
     tx.commit()?;
 
     Ok(Stats {
@@ -165,8 +205,17 @@ pub fn build(conn: &mut Connection, items: Vec<Ingested>) -> Result<Stats, EmitE
         symbol_count: items.len(),
         root_count,
         extends_count,
-        dangling_extends: dangling,
     })
+}
+
+/// `source.id` is the 1-based position in the source manifest.
+fn source_id(index: usize) -> i64 {
+    index as i64 + 1
+}
+
+/// KiCad 6 and 7 files keep the description in `ki_description`.
+fn description(props: &std::collections::BTreeMap<String, ParsedProperty>) -> String {
+    prop_either(props, "Description", "ki_description")
 }
 
 fn prop(props: &std::collections::BTreeMap<String, ParsedProperty>, key: &str) -> String {

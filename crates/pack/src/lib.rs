@@ -3,11 +3,17 @@
 //! served symbol.
 
 #[allow(dead_code)]
+mod catalog;
+#[allow(dead_code)]
 mod emit;
 mod generated_revision;
+#[allow(dead_code)]
+mod git_source;
 #[allow(dead_code)]
 mod ingest;
 mod kicad;
 mod sexpr;
+#[allow(dead_code)]
+mod sources;
 
 pub use generated_revision::{resolve_generated_revision, GeneratedRevision};

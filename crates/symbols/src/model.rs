@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Extends children store NULL here — their inherited body comes from the
 /// parent chain at resolve time.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SymbolBody {
     pub pins: Vec<Pin>,
     pub graphics: Vec<Graphic>,
@@ -222,6 +222,36 @@ pub struct ResolvedSymbol {
     /// Official and older catalog rows omit this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokito_sym: Option<String>,
+    /// Upstream library this symbol was packed from. Omitted when unknown:
+    /// generated symbols, and artifacts built before origins were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+}
+
+/// Where a packed symbol came from and the terms it is available under.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    /// Source id from the packer's manifest, e.g. `kicad-official`.
+    pub source: String,
+    pub repository: String,
+    pub commit: String,
+    /// SPDX licence expression.
+    pub license: String,
+    pub attribution: String,
+}
+
+/// One source of the catalog, as listed by `/v1/manifest` and `manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogSource {
+    #[serde(flatten)]
+    pub origin: Origin,
+    /// Text of the exception that `license` names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license_exception: Option<String>,
+    /// Its symbols resolve by exact id but are not searched, listed, or
+    /// counted in the catalog's `symbol_count`.
+    pub retired: bool,
+    pub symbol_count: u64,
 }
 
 /// A search-result row — catalog metadata only, no body.
