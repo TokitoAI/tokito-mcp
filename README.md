@@ -7,7 +7,8 @@
 - **MCP** (`POST /mcp`) — streamable HTTP JSON-RPC for LLM agents.
 - **REST** (`GET /v1/*`) — the same queries for humans and non-MCP clients.
 
-The production MCP endpoint is **`https://mcp.tokito.dev/mcp`**. Tokito
+The production MCP endpoint is **`https://mcp.tokito.dev/mcp`**. The page at
+[mcp.tokito.dev](https://mcp.tokito.dev/) has setup steps and a live search. Tokito
 Desktop uses this MCP face only: it does not call the REST routes or read a
 local copy of `symbols.sqlite`. The REST face remains available for operations,
 diagnostics, and independent integrations.
@@ -34,8 +35,8 @@ never accepts writes.
 ### Docker
 
 ```bash
-docker pull ghcr.io/tokitoai/tokito-mcp:v0.2.3
-docker run -p 8090:8090 ghcr.io/tokitoai/tokito-mcp:v0.2.3
+docker pull ghcr.io/tokitoai/tokito-mcp:v0.2.4
+docker run -p 8090:8090 ghcr.io/tokitoai/tokito-mcp:v0.2.4
 curl http://localhost:8090/v1/health
 ```
 
