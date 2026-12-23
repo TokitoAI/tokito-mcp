@@ -119,28 +119,25 @@ if [ "$reuse_published" != 1 ]; then
 
   echo "--- build packer and server in ${CI_IMAGE}"
   # Separate cargo invocations match the retired workflow's two jobs and avoid
-  # feature unification from building both packages together.
+  # feature unification from building both packages together. The target
+  # directory is new for each release and goes away with the container: the CI
+  # target volume holds output from other branches.
   docker run --rm --user 0:0 \
     --volume "$PWD:/work" \
     --workdir /work \
     --volume "tokito-cargo-registry:/usr/local/cargo/registry" \
     --volume "tokito-cargo-git:/usr/local/cargo/git" \
-    --volume "tokito-target-${BUILDKITE_PIPELINE_SLUG:-local}:/work/target" \
     --env CARGO_TERM_COLOR=always \
+    --env CARGO_TARGET_DIR=/tmp/target \
     "$CI_IMAGE" \
     bash -euo pipefail -c '
       git config --system --add safe.directory /work
-      # The target volume is shared with CI builds of other branches. Hold it and
-      # rebuild our own crates, so only code from this tag can be in the binaries.
-      exec 9>/work/target/.tokito-ci.lock
-      flock 9
-      cargo clean --release --locked -p tokito-symbols -p tokito-mcp-pack -p tokito-mcp-server
       cargo build --release --locked -p tokito-mcp-pack
       cargo build --release --locked -p tokito-mcp-server
       mkdir -p /work/ci-out
       chmod 1777 /work/ci-out
-      cp target/release/tokito-mcp-pack /work/ci-out/tokito-mcp-pack
-      cp target/release/tokito-mcp-server /work/ci-out/tokito-mcp-server
+      cp /tmp/target/release/tokito-mcp-pack /work/ci-out/tokito-mcp-pack
+      cp /tmp/target/release/tokito-mcp-server /work/ci-out/tokito-mcp-server
     '
 
   echo "--- clone kicad-symbols @ ${KICAD_SYMBOLS_REF}"

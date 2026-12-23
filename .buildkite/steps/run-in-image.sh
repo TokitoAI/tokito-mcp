@@ -26,6 +26,9 @@ shift || true
 # It grants no privilege on the host: the whole daemon is unprivileged.
 docker_args=(
   --rm
+  # Without an init, bash is PID 1 and ignores the signal of a cancelled job, so
+  # a container waiting for the target volume would still build later.
+  --init
   --user 0:0
   --volume "$PWD:/work"
   --workdir /work
@@ -80,8 +83,6 @@ exec docker run "${docker_args[@]}" "$CI_IMAGE" bash -euo pipefail -c '
     cargo generate-lockfile --manifest-path /work/Cargo.toml
   fi
 
-  chown -R "$BUILD_UID" /work/target /usr/local/cargo/registry /usr/local/cargo/git 2>/dev/null || true
-
   # --system, not --global: the build runs as a different user than the one
   # writing this config, so it has to land somewhere both can read.
   git config --system --add safe.directory /work
@@ -94,10 +95,14 @@ exec docker run "${docker_args[@]}" "$CI_IMAGE" bash -euo pipefail -c '
 
   # Two agents share the target volume, and cargo decides what is fresh by file
   # time. A checkout made while another branch was compiling looks older than
-  # that output, so cargo would link the crates of the other branch. Hold
-  # the volume for the whole recipe, then mark this checkout as newest.
+  # that output, so cargo would link the crates of the other branch. Hold the
+  # volume for the whole recipe, then mark this checkout as newest.
   exec 9>/work/target/.tokito-ci.lock
-  flock 9
+  flock -n 9 || {
+    echo "Waiting for another build to release the target volume"
+    flock -w 1800 9 || { echo "Gave up after 30 minutes" >&2; exit 1; }
+  }
+  chown -R "$BUILD_UID" /work/target /usr/local/cargo/registry /usr/local/cargo/git 2>/dev/null || true
   find /work/crates -type f -exec touch {} +
 
   exec setpriv --reuid="$BUILD_UID" --regid="$BUILD_UID" --clear-groups \

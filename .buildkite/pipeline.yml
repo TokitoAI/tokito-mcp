@@ -29,6 +29,7 @@ steps:
   - label: ":rust: ci"
     key: "required-ci"
     command: .buildkite/steps/ci.sh
+    timeout_in_minutes: 60
 
   # Hourly production smoke is not a step here. A scheduled build of this
   # pipeline would also run the Rust CI. Start a build with TASK=public-edge
