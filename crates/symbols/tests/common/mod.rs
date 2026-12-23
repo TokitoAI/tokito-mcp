@@ -254,7 +254,7 @@ pub fn fixture_db_with_connectors() -> Connection {
     // row/column-shaped count *literally unpadded* — character LCDs and
     // keypad/LED matrices are named this way in the wild, unlike KiCad's
     // generic connector family. Padding "16x2" to "16x02" unconditionally
-    // would silently lose these hits, so `normalize_query` must match both
+    // would silently lose these hits, so `match_all` must match both
     // forms via an OR group rather than rewriting in place.
     conn.execute("INSERT INTO lib(name) VALUES('Display_Character')", [])
         .unwrap();

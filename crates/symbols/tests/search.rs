@@ -457,6 +457,11 @@ fn relevance_table() {
         ("LM358", Some("Amp:LM358")),
         ("lm-358", Some("Amp:LM358")),
         ("Conn 1x02", Some("Conn:Conn_01x02")),
+        // A symbol id beats rows that merely contain its words.
+        ("Amp:LM358", Some("Amp:LM358")),
+        ("amp:lm358", Some("Amp:LM358")),
+        // An id that does not exist is plain text.
+        ("Dual:LM358", Some("Amp:LM358")),
         // Nothing to search for.
         ("_", None),
         (" -./+ ", None),
@@ -535,7 +540,18 @@ fn fts5_syntax_keeps_its_meaning() {
     assert_eq!(found(&conn, "NE555*", 10), ["Timer:NE555P"]);
     assert_eq!(found(&conn, "\"LM358\"", 10)[0], "Amp:LM358_DFN");
     assert_eq!(found(&conn, "timer NOT dual", 10), ["Timer:NE555P"]);
-    for query in ["he\"llo", "AND gate", "name:", "(pin", "nosuch:foo*"] {
+    // `^` matches at the start of a column.
+    assert_eq!(found(&conn, "^precision", 10), ["Timer:NE555P"]);
+    for query in [
+        "he\"llo",
+        "AND gate",
+        "name:",
+        "(pin",
+        "nosuch:foo*",
+        "^",
+        "{name} resistor",
+        "-name resistor",
+    ] {
         let result = search::search(
             &conn,
             search::SearchOpts {
@@ -557,7 +573,7 @@ fn no_separator_breaks_a_plain_query() {
     let conn = parts();
     let others = ['\u{a0}', '\u{301}', '™', 'Ω', '²', 'Ⓐ', '–', '😀'];
     for c in (0..128u8).map(char::from).chain(others) {
-        if ['"', '(', ')', '*'].contains(&c) {
+        if ['"', '(', ')', '{', '*', '^'].contains(&c) {
             continue; // FTS5 syntax
         }
         for query in [format!("{c}"), format!("RS{c}485"), format!("{c}RS 485{c}")] {
@@ -567,6 +583,110 @@ fn no_separator_breaks_a_plain_query() {
             }
         }
     }
+}
+
+/// A prefix makes FTS5 read every row under it, so short terms stay exact and
+/// only the first eight distinct terms of a query are expanded.
+#[test]
+fn prefix_matching_is_bounded() {
+    let conn = catalog(&[(
+        "Kit",
+        "Board",
+        "",
+        "aaa1 bbb1 ccc1 ddd1 eee1 fff1 ggg1 hhh1 iii1",
+    )]);
+    let board = ["Kit:Board"];
+    assert_eq!(found(&conn, "aaa", 10), board);
+    assert!(found(&conn, "aa", 10).is_empty());
+    assert_eq!(found(&conn, "aaa bbb ccc ddd eee fff ggg hhh", 10), board);
+    assert!(found(&conn, "aaa bbb ccc ddd eee fff ggg hhh iii", 10).is_empty());
+    // Spellings the index folds together are one term.
+    assert_eq!(
+        found(&conn, "aaa áaa Àaa âaa ãaa äaa åaa aáa aàa bbb", 10),
+        board
+    );
+}
+
+#[test]
+fn characters_the_index_drops_are_ignored() {
+    let conn = parts();
+    let expected = found(&conn, "1x2", 10);
+    assert!(!expected.is_empty());
+    for dropped in ["Ⓐ", "\u{301}", "\u{5b0}", "\u{378}"] {
+        assert_eq!(
+            found(&conn, &format!("{dropped} 1x2"), 10),
+            expected,
+            "{dropped:?}"
+        );
+        assert!(found(&conn, dropped, 10).is_empty(), "{dropped:?}");
+    }
+}
+
+#[test]
+fn full_part_numbers_find_the_symbol_that_stands_for_them() {
+    let conn = catalog(&[
+        ("MCU", "STM32F103C8Tx", "", ""),
+        ("MCU", "STM32G0B1KBTxN", "", ""),
+        ("MCU", "nRF52832-QFxx", "", ""),
+        ("MCU", "ATxmega128A1-A", "", ""),
+        ("Timer", "LM555xN", "", ""),
+        ("Timer", "NE555P", "", ""),
+        ("Regulator", "MAX38908xTD", "", ""),
+        ("Regulator", "TC2014-3.3VxCTTR", "", ""),
+        ("Interface", "LTC2856xMS8-1", "", ""),
+        ("Diode", "1N47xxA", "", ""),
+        ("Conn", "Conn_01x02", "", ""),
+        ("Switch", "SW_DIP_x08", "", ""),
+    ]);
+    let cases = [
+        ("STM32F103C8T6", Some("MCU:STM32F103C8Tx")),
+        ("stm32f103c8t6", Some("MCU:STM32F103C8Tx")),
+        ("STM32F103C8T6-TR", Some("MCU:STM32F103C8Tx")),
+        ("MCU:STM32F103C8T6", Some("MCU:STM32F103C8Tx")),
+        ("STM32F103C8T6, tray", Some("MCU:STM32F103C8Tx")),
+        ("nRF52832-QFAA-R7", Some("MCU:nRF52832-QFxx")),
+        ("LM555CN", Some("Timer:LM555xN")),
+        ("LM555CN/NOPB", Some("Timer:LM555xN")),
+        ("NE555P-TR", Some("Timer:NE555P")),
+        ("MAX38908ATD", Some("Regulator:MAX38908xTD")),
+        ("LTC2856CMS8-1#PBF", Some("Interface:LTC2856xMS8-1")),
+        ("TC2014-3.3VECTTR", Some("Regulator:TC2014-3.3VxCTTR")),
+        // Another part of the family, or no such part.
+        ("STM32F103CBT6", None),
+        ("STM32F103C8U6", None),
+        ("STM32F999Z9T9", None),
+        ("LTC2856CMS8-2", None),
+        ("LTC2856CMS8", None),
+        ("TC2014-1.8VECTTR", None),
+        ("LM5555N", None),
+        // Longer than the name, or shorter.
+        ("STM32F103C8T6A", None),
+        ("LM555CN-5", None),
+        ("STM32G0B1KBT6", None),
+        // Too little in common before the wildcard.
+        ("1N4733A", None),
+        // An `x` that is a count or a letter.
+        ("Conn_01102", None),
+        ("SW_DIP_108", None),
+        ("ATAmega128A1-A", None),
+    ];
+    for (query, expected) in cases {
+        let names = found(&conn, query, 10);
+        assert_eq!(names, expected.into_iter().collect::<Vec<_>>(), "{query:?}");
+    }
+}
+
+/// Part numbers stand in for a miss only: they add nothing to other results.
+#[test]
+fn wildcard_names_do_not_join_other_matches() {
+    let conn = catalog(&[
+        ("A", "LM555xN", "", ""),
+        ("B", "LM555CN", "", ""),
+        ("C", "Socket", "", "for LM555IN"),
+    ]);
+    assert_eq!(found(&conn, "LM555CN", 10), ["B:LM555CN"]);
+    assert_eq!(found(&conn, "LM555IN", 10), ["C:Socket"]);
+    assert_eq!(found(&conn, "LM555HN", 10), ["A:LM555xN"]);
 }
 
 #[test]

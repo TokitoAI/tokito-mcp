@@ -76,6 +76,9 @@ const HOSTILE_PROBES: &[&str] = &[
     "AND gate",
     "name:",
     "\0",
+    "STM32F103\0C8T6",
+    "Ⓐ",
+    "^R",
 ];
 
 #[tokio::test]
@@ -95,7 +98,15 @@ async fn no_hostile_probe_ever_returns_500() {
 /// `bad_request` error code REST callers already key off of.
 #[tokio::test]
 async fn malformed_quote_syntax_returns_400_not_500() {
-    for query in ["he\"llo", "unterminated \"quote", "AND gate", "name:"] {
+    for query in [
+        "he\"llo",
+        "unterminated \"quote",
+        "AND gate",
+        "name:",
+        "^",
+        "{name} resistor",
+        "-name resistor",
+    ] {
         let (status, body) = search(query).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "query {query:?}");
         assert_eq!(body["error"]["code"], "bad_request");
