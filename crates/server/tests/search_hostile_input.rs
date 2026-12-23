@@ -117,6 +117,18 @@ async fn malformed_quote_syntax_returns_400_not_500() {
     }
 }
 
+/// A query can be valid and still cost too much to run.
+#[tokio::test]
+async fn too_many_prefixes_return_400_and_say_so() {
+    let (status, body) = search(&vec!["a*"; 85].join(" ")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body={body:?}");
+    assert_eq!(body["error"]["code"], "bad_request");
+    assert_eq!(
+        body["error"]["message"],
+        "search query has too many terms or `*` prefixes"
+    );
+}
+
 /// Ordinary punctuation is text to split on, not FTS5 syntax
 /// (TokitoAI/tokito-mcp#152): each of these used to be a 400.
 #[tokio::test]

@@ -676,17 +676,195 @@ fn full_part_numbers_find_the_symbol_that_stands_for_them() {
     }
 }
 
-/// Part numbers stand in for a miss only: they add nothing to other results.
+/// A whole part number typed alone goes before rows that only mention it, but
+/// never next to the part itself, and among other words it only fills a miss.
 #[test]
-fn wildcard_names_do_not_join_other_matches() {
+fn a_part_number_beats_rows_that_mention_it() {
     let conn = catalog(&[
         ("A", "LM555xN", "", ""),
         ("B", "LM555CN", "", ""),
         ("C", "Socket", "", "for LM555IN"),
     ]);
     assert_eq!(found(&conn, "LM555CN", 10), ["B:LM555CN"]);
-    assert_eq!(found(&conn, "LM555IN", 10), ["C:Socket"]);
+    assert_eq!(found(&conn, "LM555IN", 10), ["A:LM555xN", "C:Socket"]);
+    assert_eq!(found(&conn, "LM555IN", 1), ["A:LM555xN"]);
+    assert_eq!(found(&conn, "for LM555IN", 10), ["C:Socket"]);
     assert_eq!(found(&conn, "LM555HN", 10), ["A:LM555xN"]);
+    assert_eq!(found(&conn, "for LM555HN", 10), ["A:LM555xN"]);
+}
+
+/// `MCP6L01R` has its supply pins swapped, so `MCP6L01x` must not stand for it
+/// even though no symbol fits the full number.
+#[test]
+fn a_wildcard_does_not_cover_a_variant_with_its_own_symbol() {
+    let conn = catalog(&[
+        ("Amp", "MCP6L01x-xOT", "", ""),
+        ("Amp", "MCP6L01x-xLT", "", ""),
+        ("Amp", "MCP6L01Rx-xOT", "", ""),
+        ("Amp", "MCP6L01Ux-xOT", "", ""),
+        ("Reg", "MCP16301x-xCH", "", ""),
+        ("Reg", "MCP16301Hx-xCH", "", ""),
+        ("Reg", "MCP1640x-xCHY", "", ""),
+        ("Reg", "MCP1640Bx-xCHY", "", ""),
+        // Its second wildcard has the variant.
+        ("Ref", "LT1634xxS8", "", ""),
+        ("Ref", "LT1634xCZ", "", ""),
+        // Another library's name says nothing about this one's.
+        ("Other", "MCP6L01T-E-OT", "", ""),
+    ]);
+    for query in [
+        "MCP6L01R-EOT",
+        "mcp6l01r-eot",
+        "MCP6L01R-EOT-TR",
+        "MCP6L01U-ELT",
+        "MCP16301H-ECH",
+        "MCP1640B-ICHY",
+        "LT1634ACS8",
+    ] {
+        assert!(found(&conn, query, 10).is_empty(), "{query:?}");
+    }
+    for (query, expected) in [
+        ("MCP6L01T-EOT", "Amp:MCP6L01x-xOT"),
+        ("MCP6L01T-ELT", "Amp:MCP6L01x-xLT"),
+        ("MCP16301T-ECH", "Reg:MCP16301x-xCH"),
+        ("LT1634AIS8", "Ref:LT1634xxS8"),
+    ] {
+        assert_eq!(found(&conn, query, 10), [expected], "{query:?}");
+    }
+}
+
+/// The variant rules a name out even when the caller's filters hide it.
+#[test]
+fn a_filtered_out_variant_still_counts() {
+    let conn = catalog(&[
+        ("Amp", "MCP6L01x-xOT", "", ""),
+        ("Amp", "MCP6L01Rx-xOT", "", ""),
+    ]);
+    conn.execute(
+        "UPDATE symbol SET pin_count = 5 WHERE name = 'MCP6L01x-xOT'",
+        [],
+    )
+    .unwrap();
+    let compatible = |query| {
+        let opts = search::CompatibleOpts {
+            pins: Some(5),
+            fp_pattern: None,
+            query: Some(query),
+            limit: 10,
+            lib_filter: None,
+        };
+        hit_names(&search::find_compatible(&conn, opts).unwrap())
+    };
+    assert_eq!(compatible("MCP6L01T-EOT"), ["Amp:MCP6L01x-xOT"]);
+    assert!(compatible("MCP6L01R-EOT").is_empty());
+}
+
+#[test]
+fn a_bare_reel_suffix_is_dropped_only_after_a_digit() {
+    let conn = catalog(&[
+        ("MCU", "STM32F103C8Tx", "", ""),
+        ("Reg", "LD1117S33", "", ""),
+        ("Reg", "LD1117S50", "", ""),
+        ("Reg", "LD1117S50TR_SOT223", "", ""),
+        ("Reg", "TC2014-3.3VxCT", "", ""),
+        ("Reg", "LK112M33", "", ""),
+        ("Reg", "LK112M33TR", "", ""),
+    ]);
+    for (query, expected) in [
+        ("STM32F103C8T6TR", Some("MCU:STM32F103C8Tx")),
+        ("stm32f103c8t6tr", Some("MCU:STM32F103C8Tx")),
+        ("LD1117S33TR", Some("Reg:LD1117S33")),
+        // The library spells the `TR` out, so it is part of the name.
+        ("LD1117S50TR", Some("Reg:LD1117S50TR_SOT223")),
+        ("LK112M33TR", Some("Reg:LK112M33TR")),
+        // `CT` and `CTTR` could be different packages.
+        ("TC2014-3.3VECTTR", None),
+    ] {
+        let names = found(&conn, query, 10);
+        assert_eq!(names, expected.into_iter().collect::<Vec<_>>(), "{query:?}");
+    }
+}
+
+#[test]
+fn a_part_number_stays_in_the_library_typed_before_it() {
+    let conn = catalog(&[("MCU_ST", "STM32F103C8Tx", "", ""), ("Device", "R", "", "")]);
+    for query in [
+        "MCU_ST:STM32F103C8T6",
+        "mcu_st:STM32F103C8T6-TR",
+        "tray, MCU_ST:STM32F103C8T6",
+    ] {
+        assert_eq!(
+            found(&conn, query, 10),
+            ["MCU_ST:STM32F103C8Tx"],
+            "{query:?}"
+        );
+    }
+    for query in [
+        "foo:STM32F103C8T6",
+        "Device:STM32F103C8T6",
+        "Device:STM32F103C8T6TR",
+        "tray, Device:STM32F103C8T6",
+    ] {
+        assert!(found(&conn, query, 10).is_empty(), "{query:?}");
+    }
+}
+
+/// Each term of a number adds to the cost of looking it up.
+#[test]
+fn a_part_number_has_as_many_terms_as_a_name() {
+    let conn = catalog(&[
+        ("A", "AB-1-2-3-4-5-6-7-8x", "", ""),
+        ("A", "AB-1-2-3-4-5-6-7-8-9-0x", "", ""),
+    ]);
+    assert_eq!(
+        found(&conn, "AB-1-2-3-4-5-6-7-8C", 10),
+        ["A:AB-1-2-3-4-5-6-7-8x"]
+    );
+    assert!(found(&conn, "AB-1-2-3-4-5-6-7-8-9-0C", 10).is_empty());
+    // A word that is too long does not hide a shorter one.
+    let query = format!("{}qz9 AB-1-2-3-4-5-6-7-8C", "5-".repeat(29));
+    assert_eq!(found(&conn, &query, 10), ["A:AB-1-2-3-4-5-6-7-8x"]);
+}
+
+#[test]
+fn fts5_queries_are_bounded() {
+    let conn = parts();
+    let run = |query: &str| {
+        search::search(
+            &conn,
+            search::SearchOpts {
+                query,
+                limit: 10,
+                lib_filter: None,
+            },
+        )
+    };
+    let prefixes = |n| vec!["a*"; n].join(" ");
+    let terms = |n| vec!["timer"; n].join(" OR ");
+    let initials = |n| vec!["^a"; n].join(" ");
+    for query in [
+        prefixes(8),
+        terms(32),
+        initials(32),
+        format!("\"{}\"", "* ".repeat(20)),
+    ] {
+        assert!(run(&query).is_ok(), "{query:?}");
+    }
+    for query in [
+        prefixes(9),
+        terms(33),
+        initials(33),
+        format!("\"{}\"", "1 ".repeat(33)),
+        format!("\"{}\"", "AND ".repeat(33)),
+        format!("NEAR({}, 9)", "1 ".repeat(33)),
+    ] {
+        assert!(
+            matches!(run(&query), Err(tokito_symbols::Error::QueryTooBroad)),
+            "{query:?}"
+        );
+    }
+    // Plain text has its own bounds and is never refused.
+    assert!(run(&vec!["timer"; 40].join(" ")).is_ok());
 }
 
 #[test]
