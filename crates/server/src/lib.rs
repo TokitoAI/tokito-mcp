@@ -5,6 +5,7 @@
 
 pub mod error;
 pub mod generated_api;
+mod landing;
 pub mod mcp;
 pub mod part_offer_query;
 pub mod rest;
@@ -114,6 +115,7 @@ pub fn build_app_with_config(state: AppState, cfg: ServerConfig) -> Router {
 
     Router::new()
         .merge(rest)
+        .merge(landing::routes())
         .nest_service("/mcp", mcp_service)
         .layer(RequestBodyLimitLayer::new(REST_BODY_LIMIT_BYTES))
         .layer(tower::limit::ConcurrencyLimitLayer::new(
