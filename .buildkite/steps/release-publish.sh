@@ -53,6 +53,14 @@ require_40_hex() {
 }
 require_40_hex KICAD_FOOTPRINTS_REF "$KICAD_FOOTPRINTS_REF"
 
+# The licences of the packed data ask for these next to every copy of it.
+notices=(NOTICE.md)
+for file in licenses/*; do
+  notices+=("${file##*/}")
+done
+mkdir -p ci-out
+cp NOTICE.md licenses/* ci-out/
+
 mint_gh_token() {
   GH_TOKEN="$(/usr/local/bin/tokito-gh-token)"
   export GH_TOKEN
@@ -110,7 +118,7 @@ if [ "$reuse_published" != 1 ]; then
     python3 scripts/check-version.py --release-tag "$version"
 
   mkdir -p ci-out
-  rm -rf ci-out/sources ci-out/kicad-footprints.git
+  rm -rf ci-out/sources ci-out/kicad-footprints.git ci-out/previous.sqlite
   rm -f ci-out/symbols.sqlite ci-out/manifest.json ci-out/build.log \
     ci-out/tokito-mcp-pack ci-out/tokito-mcp-server \
     ci-out/tokito-mcp-server-linux-x86_64 ci-out/SHA256SUMS
@@ -172,6 +180,26 @@ if [ "$reuse_published" != 1 ]; then
   echo "--- build.log"
   cat ci-out/build.log
 
+  echo "--- every id of the previous release must still resolve"
+  # A rerun of a published tag never gets here: it reuses the published catalog.
+  mint_gh_token
+  previous="$(scripts/previous-catalog.sh "$version" ci-out/previous.sqlite)"
+  if [ -n "$previous" ]; then
+    echo "comparing with ${previous}"
+    docker run --rm --user 0:0 \
+      --volume "$PWD:/work" \
+      --workdir /work \
+      --volume "tokito-cargo-registry:/usr/local/cargo/registry" \
+      --volume "tokito-cargo-git:/usr/local/cargo/git" \
+      --env CARGO_TARGET_DIR=/tmp/target \
+      --env OLD_CATALOG=/work/ci-out/previous.sqlite \
+      --env NEW_CATALOG=/work/ci-out/symbols.sqlite \
+      "$CI_IMAGE" \
+      cargo test --locked -p tokito-symbols --test catalog_compat -- --ignored --nocapture
+  else
+    echo "no previous release, nothing to compare"
+  fi
+
   echo "--- stage catalog for docker build context"
   cp ci-out/symbols.sqlite ./symbols.sqlite
 
@@ -224,7 +252,8 @@ if [ "$reuse_published" != 1 ]; then
   cp ci-out/tokito-mcp-server ci-out/tokito-mcp-server-linux-x86_64
   (
     cd ci-out
-    sha256sum symbols.sqlite manifest.json build.log tokito-mcp-server-linux-x86_64 > SHA256SUMS
+    sha256sum symbols.sqlite manifest.json build.log tokito-mcp-server-linux-x86_64 \
+      "${notices[@]}" > SHA256SUMS
   )
 fi
 
@@ -236,6 +265,7 @@ release_notes="$(cat <<EOF
 - \`manifest.json\` — versions, counts, blake3 checksums
 - \`build.log\`     — sources, findings, top libs, sizes
 - \`tokito-mcp-server-linux-x86_64\` — pre-built server binary
+- \`NOTICE.md\` and the licence texts — sources and licences of the catalog data
 - \`SHA256SUMS\` — SHA-256 of the files above
 
 ### Docker
@@ -274,6 +304,7 @@ gh release upload "$version" \
   ci-out/build.log \
   ci-out/tokito-mcp-server-linux-x86_64 \
   ci-out/SHA256SUMS \
+  "${notices[@]/#/ci-out/}" \
   --repo "$REPO_GH" \
   --clobber
 

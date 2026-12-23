@@ -351,8 +351,9 @@ async fn get_symbol_tool_reports_the_origin() {
         .lock()
         .unwrap()
         .execute_batch(
-            "INSERT INTO source VALUES (1, 'upstream', 'https://example.invalid/r',
-               printf('%040d', 1), 'CC-BY-4.0', NULL, 'Someone', 0);
+            "INSERT INTO source(id, name, repository, revision, license, attribution)
+             VALUES (1, 'upstream', 'https://example.invalid/r', printf('%040d', 1),
+                     'CC-BY-4.0', 'Someone');
              UPDATE lib SET source_id = 1 WHERE name = 'Device';",
         )
         .unwrap();

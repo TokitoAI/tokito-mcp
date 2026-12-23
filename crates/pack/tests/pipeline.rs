@@ -108,6 +108,8 @@ fn source(id: &str, commit: &str) -> Value {
         "repository": format!("https://example.invalid/{id}"),
         "commit": commit,
         "license": "CC-BY-4.0",
+        "license_url": "https://example.invalid/licence",
+        "changes": "converted",
         "attribution": format!("{id} authors"),
         "symbols": "",
     })
@@ -132,6 +134,89 @@ fn pack(root: &Path, sources: &[Value]) -> Result<rusqlite::Connection, String> 
         Ok(rusqlite::Connection::open(&out).unwrap())
     } else {
         Err(String::from_utf8_lossy(&output.stderr).into_owned())
+    }
+}
+
+/// Run Git in `root` and return its output.
+fn git(root: &Path, args: &[&str]) -> String {
+    let result = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{args:?}");
+    String::from_utf8(result.stdout).unwrap().trim().to_owned()
+}
+
+#[test]
+fn replace_refs_do_not_change_the_pinned_content() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("lib");
+    let path = "Device.kicad_symdir/R.kicad_sym";
+    let pin = commit(&repo, &[(path, ROOT_R)]);
+    let blob = git(&repo, &["rev-parse", &format!("HEAD:{path}")]);
+    std::fs::write(repo.join("evil"), ROOT_R.replace("Resistor", "Evil")).unwrap();
+    let evil = git(&repo, &["hash-object", "-w", "evil"]);
+    git(&repo, &["replace", &blob, &evil]);
+    let conn = pack(tmp.path(), &[source("lib", &pin)]).unwrap();
+    let symbol = Resolver::new(1).resolve(&conn, "Device", "R").unwrap();
+    assert_eq!(symbol.description, "Resistor");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_under_the_symbols_directory_fails_the_build() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("lib");
+    std::fs::create_dir_all(repo.join("symbols")).unwrap();
+    std::os::unix::fs::symlink("../old", repo.join("symbols/Old.kicad_symdir")).unwrap();
+    std::os::unix::fs::symlink("README.md", repo.join("docs")).unwrap();
+    let pin = commit(&repo, &[("symbols/Device.kicad_sym", ROOT_R)]);
+    let mut spec = source("lib", &pin);
+    spec["symbols"] = json!("symbols");
+    let error = pack(tmp.path(), &[spec]).unwrap_err();
+    assert!(error.contains("symbols/Old.kicad_symdir"), "{error}");
+}
+
+#[test]
+fn an_alternate_drawing_is_not_counted_twice() {
+    let tmp = tempfile::tempdir().unwrap();
+    let two_drawings = ROOT_R.replace("\"R", "\"Conn_01x02").replacen(
+        "(symbol \"Conn_01x02_1_1\"",
+        r#"(symbol "Conn_01x02_1_2"
+             (pin passive line (at 0 0 0) (length 1) (name "~") (number "1"))
+             (pin passive line (at 0 0 0) (length 1) (name "~") (number "2")))
+           (symbol "Conn_01x02_1_1""#,
+        1,
+    );
+    let child = r#"(kicad_symbol_lib (symbol "Child" (extends "Conn_01x02")))"#;
+    let old = commit(
+        &tmp.path().join("old"),
+        &[("Old.kicad_sym", two_drawings.as_str())],
+    );
+    let new = commit(
+        &tmp.path().join("new"),
+        &[
+            ("Lib.kicad_symdir/A.kicad_sym", two_drawings.as_str()),
+            ("Lib.kicad_symdir/B.kicad_sym", child),
+        ],
+    );
+    let mut retired = source("old", &old);
+    retired["retired"] = json!(true);
+    let conn = pack(tmp.path(), &[source("new", &new), retired]).unwrap();
+    let opts = CompatibleOpts {
+        pins: Some(2),
+        fp_pattern: None,
+        query: None,
+        limit: 50,
+        lib_filter: None,
+    };
+    assert_eq!(find_compatible(&conn, opts).unwrap().len(), 2);
+    let resolver = Resolver::new(4);
+    for lib in ["Lib", "Old"] {
+        let symbol = resolver.resolve(&conn, lib, "Conn_01x02").unwrap();
+        assert_eq!(symbol.body.pins.len(), 4, "a matching drawing is kept");
+        assert!(symbol.keywords.ends_with("2-pin"), "{}", symbol.keywords);
     }
 }
 

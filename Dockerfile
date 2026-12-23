@@ -77,6 +77,10 @@ COPY --from=builder /work/target/release/tokito-mcp-server /usr/local/bin/tokito
 # so the runtime can never bypass a supplied digest check.
 COPY --from=catalog-validator /validation/symbols.sqlite /opt/tokito/symbols.sqlite
 
+# The catalog's licences ask for these next to every copy of it.
+COPY NOTICE.md /opt/tokito/
+COPY licenses /opt/tokito/licenses
+
 USER tokito
 
 ENV TOKITO_MCP_DB=/opt/tokito/symbols.sqlite \

@@ -248,6 +248,11 @@ pub struct CatalogSource {
     /// Text of the exception that `license` names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub license_exception: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license_url: Option<String>,
+    /// How the packed data differs from the original.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<String>,
     /// Its symbols resolve by exact id but are not searched, listed, or
     /// counted in the catalog's `symbol_count`.
     pub retired: bool,

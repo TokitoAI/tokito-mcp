@@ -1,10 +1,14 @@
 //! Combine the parsed sources into one catalog and check it.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use tokito_symbols::MAX_EXTENDS_DEPTH;
 
-use crate::{ingest::Ingested, kicad::ParsedSymbol, sources::SourceSpec};
+use crate::{
+    ingest::Ingested,
+    kicad::{ParsedPin, ParsedSymbol},
+    sources::SourceSpec,
+};
 
 /// Symbols are paired with the index of their source.
 pub struct Catalog {
@@ -28,7 +32,8 @@ impl Retired {
     }
 }
 
-/// Problems a reviewer must see. Everything but `pinless` fails the build.
+/// What a reviewer must see. Collisions, duplicates and dangling extends fail
+/// the build.
 #[derive(Default)]
 pub struct Findings {
     pub library_collisions: Vec<String>,
@@ -37,6 +42,10 @@ pub struct Findings {
     /// Symbols without pins that are not power symbols, graphics, or kept off
     /// the board or the BOM.
     pub pinless: Vec<String>,
+    /// Left out: official KiCad symbols in a source under another licence.
+    pub kicad_copies: Vec<String>,
+    /// Packed without the alternate drawing, whose pins contradict the primary.
+    pub dropped_alternates: Vec<String>,
 }
 
 impl Findings {
@@ -49,13 +58,21 @@ impl Findings {
 
 type Id = (String, String);
 
-/// `parsed` holds one list of symbols per entry of `sources`.
+/// `parsed` holds one list of symbols per entry of `sources`. The first source
+/// and its retired pins are the official KiCad library.
 pub fn assemble(sources: &[SourceSpec], parsed: Vec<Vec<Ingested>>) -> Catalog {
     let mut findings = Findings::default();
     let mut live = Vec::new();
     let mut retired = Vec::new();
     let mut taken: HashSet<Id> = HashSet::new();
     let mut lib_owner: BTreeMap<String, usize> = BTreeMap::new();
+    let official: HashSet<_> = parsed
+        .iter()
+        .enumerate()
+        .filter(|(source, _)| *source == 0 || sources[*source].retired)
+        .flat_map(|(_, items)| items)
+        .filter_map(|item| drawing(&item.symbol))
+        .collect();
     let (retired_sources, live_sources): (Vec<_>, Vec<_>) = parsed
         .into_iter()
         .enumerate()
@@ -63,6 +80,21 @@ pub fn assemble(sources: &[SourceSpec], parsed: Vec<Vec<Ingested>>) -> Catalog {
 
     for (source, mut items) in live_sources {
         items.sort_by(|a, b| (&a.lib, &a.symbol.name).cmp(&(&b.lib, &b.symbol.name)));
+        if sources[source].license != sources[0].license {
+            let copies = ids_with_root(&items, |root| {
+                drawing(root).is_some_and(|drawing| official.contains(&drawing))
+            });
+            items.retain(|item| !copies.contains(&id(item)));
+            findings.kicad_copies.extend(labels(&copies));
+        }
+        // Official bodies are already released and stay as they are.
+        if source != 0 {
+            let wrong = ids_with_root(&items, |root| !wrong_alternates(root).is_empty());
+            for item in &mut items {
+                drop_wrong_alternates(&mut item.symbol);
+            }
+            findings.dropped_alternates.extend(labels(&wrong));
+        }
         let libs: HashSet<&String> = items.iter().map(|item| &item.lib).collect();
         for lib in libs {
             if let Some(owner) = lib_owner.insert(lib.clone(), source) {
@@ -117,6 +149,90 @@ fn index(items: &[Ingested]) -> HashMap<(&str, &str), &ParsedSymbol> {
         .collect()
 }
 
+fn labels(ids: &BTreeSet<Id>) -> impl Iterator<Item = String> + '_ {
+    ids.iter().map(|(lib, name)| format!("{lib}:{name}"))
+}
+
+/// The ids whose body, their own or the inherited one, satisfies `test`.
+fn ids_with_root(items: &[Ingested], test: impl Fn(&ParsedSymbol) -> bool) -> BTreeSet<Id> {
+    let by_id = index(items);
+    items
+        .iter()
+        .filter(|item| root_of(item, &by_id).is_ok_and(&test))
+        .map(id)
+        .collect()
+}
+
+/// KiCad 6 files write an empty pin name as `~`.
+fn pin_name(pin: &ParsedPin) -> &str {
+    if pin.name == "~" {
+        ""
+    } else {
+        &pin.name
+    }
+}
+
+/// Pins and graphics in a form that compares equal for the same drawing.
+/// `None` when there is nothing to compare.
+fn drawing(symbol: &ParsedSymbol) -> Option<Vec<String>> {
+    let pins = symbol.pins.iter().map(|pin| {
+        let name = pin_name(pin).to_owned();
+        format!(
+            "{:?}",
+            ParsedPin {
+                name,
+                ..pin.clone()
+            }
+        )
+    });
+    let graphics = symbol.graphics.iter().map(|g| format!("{g:?}"));
+    let mut parts: Vec<_> = pins.chain(graphics).collect();
+    parts.sort();
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// Alternate body styles whose pin numbers or names differ from the primary
+/// drawing. Body style 0 belongs to every drawing.
+fn wrong_alternates(symbol: &ParsedSymbol) -> BTreeSet<u8> {
+    let pins = |style| -> BTreeSet<(&str, &str)> {
+        let drawn = symbol.pins.iter();
+        drawn
+            .filter(|pin| pin.body_style == 0 || pin.body_style == style)
+            .map(|pin| (pin.number.as_str(), pin_name(pin)))
+            .collect()
+    };
+    let styles = symbol.units.iter().map(|&(_, style)| style);
+    styles
+        .filter(|&style| style > 1 && pins(style) != pins(1))
+        .collect()
+}
+
+fn drop_wrong_alternates(symbol: &mut ParsedSymbol) {
+    let wrong = wrong_alternates(symbol);
+    symbol.pins.retain(|pin| !wrong.contains(&pin.body_style));
+    symbol.graphics.retain(|g| !wrong.contains(&g.body_style));
+    symbol.units.retain(|(_, style)| !wrong.contains(style));
+}
+
+/// The end of a symbol's `extends` chain, or what breaks the chain.
+fn root_of<'a>(
+    item: &'a Ingested,
+    by_id: &HashMap<(&str, &str), &'a ParsedSymbol>,
+) -> Result<&'a ParsedSymbol, String> {
+    let mut root = &item.symbol;
+    let mut depth = 1;
+    while let Some(parent) = &root.extends {
+        depth += 1;
+        root = by_id
+            .get(&(item.lib.as_str(), parent.as_str()))
+            .ok_or_else(|| parent.clone())?;
+        if depth > MAX_EXTENDS_DEPTH {
+            return Err(format!("{parent} (chain too deep)"));
+        }
+    }
+    Ok(root)
+}
+
 /// Record what is wrong with one symbol, and return the root of its `extends`
 /// chain when it has one.
 fn check<'a>(
@@ -129,26 +245,15 @@ fn check<'a>(
     if !taken.insert(id(item)) {
         findings.duplicate_ids.push(label.clone());
     }
-    let mut root = &item.symbol;
-    let mut depth = 1;
-    while let Some(parent) = &root.extends {
-        depth += 1;
-        match by_id.get(&(item.lib.as_str(), parent.as_str())) {
-            Some(found) if depth <= MAX_EXTENDS_DEPTH => root = found,
-            Some(_) => {
-                findings
-                    .dangling_extends
-                    .push(format!("{label} -> {parent} (chain too deep)"));
-                return None;
-            }
-            None => {
-                findings
-                    .dangling_extends
-                    .push(format!("{label} -> {parent}"));
-                return None;
-            }
+    let root = match root_of(item, by_id) {
+        Ok(root) => root,
+        Err(broken) => {
+            findings
+                .dangling_extends
+                .push(format!("{label} -> {broken}"));
+            return None;
         }
-    }
+    };
     if root.pins.is_empty() && !needs_no_pins(root) {
         findings.pinless.push(label);
     }
@@ -175,6 +280,8 @@ mod tests {
             commit: "a".repeat(40),
             license: "CC-BY-4.0".into(),
             license_exception: None,
+            license_url: "https://example.invalid/l".into(),
+            changes: "C".into(),
             attribution: "A".into(),
             symbols: String::new(),
             strip_library_prefix: false,
@@ -220,6 +327,97 @@ mod tests {
         };
         assert_eq!(gone.item.symbol.name, "GONE");
         assert_eq!(gone.root().pins.len(), 5, "geometry of the old pin");
+    }
+
+    /// A two-pin symbol with an alternate drawing, and a symbol derived from it.
+    fn two_drawings(name: &str, alternate: [(&str, &str); 2]) -> String {
+        let block = |style: u8, pins: [(&str, &str); 2]| {
+            let pins = pins.map(|(number, name)| {
+                format!(r#"(pin passive line (at 0 0 0) (length 1) (name "{name}") (number "{number}"))"#)
+            });
+            let circle = "(circle (center 0 0) (radius 1))";
+            format!(r#"(symbol "{name}_1_{style}" {circle} {})"#, pins.concat())
+        };
+        format!(
+            r#"(symbol "{name}" {} {}) (symbol "{name}_D" (extends "{name}"))"#,
+            block(1, [("1", "A"), ("2", "~")]),
+            block(2, alternate),
+        )
+    }
+
+    #[test]
+    fn drops_an_alternate_drawing_that_contradicts_the_primary() {
+        let lib = [
+            two_drawings("GOOD", [("2", ""), ("1", "A")]),
+            two_drawings("RENAMED", [("1", "K"), ("2", "")]),
+            two_drawings("RENUMBERED", [("1", "A"), ("3", "")]),
+        ]
+        .concat();
+        let sources = [source("official", false), source("other", false)];
+        let parsed = vec![items("Official", &lib), items("Other", &lib)];
+        let catalog = assemble(&sources, parsed);
+        for (source, item) in &catalog.live {
+            let symbol = &item.symbol;
+            if symbol.extends.is_some() {
+                continue;
+            }
+            let kept = *source == 0 || symbol.name == "GOOD";
+            let drawings = if kept { 2 } else { 1 };
+            assert_eq!(symbol.pins.len(), 2 * drawings, "{source} {}", symbol.name);
+            assert_eq!(symbol.graphics.len(), drawings);
+            assert_eq!(symbol.units.len(), drawings);
+            assert_eq!(symbol.pin_count(), 2);
+        }
+        assert_eq!(
+            catalog.findings.dropped_alternates,
+            ["RENAMED", "RENAMED_D", "RENUMBERED", "RENUMBERED_D"].map(|n| format!("Other:{n}"))
+        );
+    }
+
+    #[test]
+    fn drops_kicad_copies_from_sources_under_another_licence() {
+        let lib = |mine: usize| {
+            format!(
+                r#"{} {} (symbol "COPY_D" (extends "COPY")) (symbol "EMPTY")"#,
+                part("COPY", 3),
+                part("OWN", mine)
+            )
+        };
+        let mut other = source("other", false);
+        other.license = "CC-BY-SA-4.0".into();
+        let sources = [
+            source("official", false),
+            source("old", true),
+            source("same-licence", false),
+            other,
+        ];
+        let parsed = vec![
+            items("Official", r#"(symbol "EMPTY")"#),
+            items("Official", &part("X", 3)),
+            items("Same", &lib(4)),
+            items("Other", &lib(5).replace("(name \"\")", "(name \"~\")")),
+        ];
+        let catalog = assemble(&sources, parsed);
+        assert!(!catalog.findings.is_fatal());
+        let live: Vec<_> = catalog
+            .live
+            .iter()
+            .map(|(_, item)| format!("{}:{}", item.lib, item.symbol.name))
+            .collect();
+        assert_eq!(
+            live,
+            [
+                "Official:EMPTY",
+                "Same:COPY",
+                "Same:COPY_D",
+                "Same:EMPTY",
+                "Same:OWN",
+                "Other:EMPTY",
+                "Other:OWN"
+            ]
+        );
+        let copies = &catalog.findings.kicad_copies;
+        assert_eq!(copies, &["Other:COPY", "Other:COPY_D"]);
     }
 
     #[test]

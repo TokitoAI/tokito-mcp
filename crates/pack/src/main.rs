@@ -118,6 +118,8 @@ fn main() -> anyhow::Result<()> {
         extending = stats.extends_count,
         retired = catalog.retired.len(),
         pinless = findings.pinless.len(),
+        kicad_copies = findings.kicad_copies.len(),
+        dropped_alternates = findings.dropped_alternates.len(),
         secs = t_emit.elapsed().as_secs_f32(),
         "emit done"
     );

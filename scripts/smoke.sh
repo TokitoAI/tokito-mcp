@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Live smoke test against a running tokito-mcp-server.
 #
-# Defaults to http://127.0.0.1:8090 and the 22,756-symbol artifact built from
-# CERN's kicad-symbols. Override with $TOKITO_MCP_URL.
+# Defaults to http://127.0.0.1:8090 and the 60,593-symbol catalog built
+# from crates/pack/sources.json. Override with $TOKITO_MCP_URL.
 #
 # Usage:
 #   ./scripts/smoke.sh                       # exits non-zero on any failure

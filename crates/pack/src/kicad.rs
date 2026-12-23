@@ -27,6 +27,13 @@ pub struct ParsedSymbol {
     pub is_power: bool,
 }
 
+impl ParsedSymbol {
+    /// Pins of the primary drawing. An alternate one repeats the same pins.
+    pub fn pin_count(&self) -> usize {
+        self.pins.iter().filter(|pin| pin.body_style <= 1).count()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ParsedFlags {
     pub in_bom: bool,

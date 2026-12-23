@@ -19,5 +19,6 @@ tracing.workspace = true
 unicode-normalization.workspace = true
 
 [dev-dependencies]
+tempfile = "3"
 rusqlite.workspace = true
 postcard.workspace = true
