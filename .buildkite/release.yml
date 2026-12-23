@@ -1,0 +1,32 @@
+# Release steps for a tag build. Uploaded conditionally by upload.sh — never
+# by pipeline.yml directly. That split is the fix for `if: build.tag != null`,
+# the conditional this replaces: its exact semantics were never verified, and
+# on two real tag builds — tokito-api #101 on master, #103 on branch v0.10.24
+# at commit d87b1d1 — the gated wait/block/publish steps silently did not
+# appear at all. The build page showed only "3 skipped steps hidden", no
+# error, nothing to click on. v0.10.24 never published to GHCR and nobody
+# found out from the build itself.
+#
+# This file carries no `if:` conditions, and does not need any: upload.sh only
+# ever uploads it when BUILDKITE_TAG is set, printing that decision to the log
+# before it does.
+#
+# Ported from the retired `.github/workflows/release.yml`.
+
+env:
+  CI_IMAGE: "tokito-ci-linux:1.96.0"
+
+agents:
+  queue: "${TOKITO_CI_QUEUE:-linux}"
+
+steps:
+  # There is deliberately NO block step here — same call as tokito-api's
+  # release.yml (2026-09-26): pushing a version tag is already the deliberate
+  # act. Production is guarded downstream: tokito-mcp-release-watch on the
+  # deploy host pulls the published release.
+  - label: ":ghost: publish catalog, image, and GitHub release"
+    key: "release-publish"
+    depends_on:
+      - "required-ci"
+    command: .buildkite/steps/release-publish.sh
+    timeout_in_minutes: 90

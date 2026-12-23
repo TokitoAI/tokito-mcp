@@ -194,17 +194,18 @@ that works without Chrono. Keep the `chrono` feature disabled. Once a release
 contains that change, switch back to the registry package and remove the Git
 source from `deny.toml` after verifying the lockfile and rerunning CI.
 
-Pull requests and pushes to `main` run (`.github/workflows/ci.yml`):
+Pull requests and pushes to `main` run on Buildkite (`.buildkite/pipeline.yml`):
 
-| Job | What it checks |
+| Check | What it checks |
 |-----|----------------|
 | `package + advertised version` | Workspace version matches README/Docker tag via `scripts/check-version.py` |
 | `cargo fmt` | Rust formatting |
-| `cargo clippy` | Lint clean (`RUSTFLAGS=-D warnings`) |
+| `cargo clippy` | Lint clean (`-D warnings`) |
 | `cargo test` | Unit + integration tests (including the generated-symbol tests against a stub tokito-api serving `crates/server/tests/fixtures/generated-chain.golden.json`) |
-| `Docker health + MCP smoke` | Build image, wait for health, run `scripts/protocol-smoke.sh` (initialize, full tools/list, procurement call, generated-symbol sentinel calls) |
+| production compose | `deploy/production/compose.yml` parses |
+| Docker health + MCP smoke | Download the latest released catalog, build the image, wait for health, run `scripts/protocol-smoke.sh` (initialize, full tools/list, procurement call, generated-symbol sentinel calls) |
 
-Release tags additionally publish the container image (`.github/workflows/release.yml`).
+Release tags additionally pack the catalog, publish the container image, and cut the GitHub Release (`.buildkite/release.yml`). An hourly Buildkite schedule with `TASK=public-edge` repeats the credential-free production protocol smoke against `https://mcp.tokito.dev/mcp`.
 
 The golden file the generated-symbol tests serve must stay a byte-identical
 copy of tokito-api's `crates/catalog-ingestion/tests/golden/generated-chain.golden.json`.

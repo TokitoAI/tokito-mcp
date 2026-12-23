@@ -91,26 +91,17 @@ The image healthcheck calls the installed `curl` binary against
 `http://localhost:8090/v1/health`. Cloudflared starts only after this check
 passes.
 
-Before deploying, verify the immutable image's GitHub/Sigstore build
-provenance against this repository:
+Release files ship with `SHA256SUMS`. After downloading a release, verify
+each consumed file against that list before installing the binary or trusting
+the catalog:
 
 ```bash
-gh attestation verify \
-  oci://ghcr.io/tokitoai/tokito-mcp:<release-tag> \
-  --repo TokitoAI/tokito-mcp
+sha256sum -c SHA256SUMS
 ```
 
-Release files are attested individually. After downloading a release, verify
-each consumed file before trusting `SHA256SUMS` or installing the binary:
-
-```bash
-gh attestation verify ./tokito-mcp-server-linux-x86_64 \
-  --repo TokitoAI/tokito-mcp
-gh attestation verify ./symbols.sqlite --repo TokitoAI/tokito-mcp
-```
-
-Attestations use GitHub Actions OIDC with short-lived Sigstore certificates;
-there is no long-lived signing key in repository or VPS secrets.
+GitHub/Sigstore attestations previously used GitHub Actions OIDC. Buildkite
+Linux agents have no GitHub OIDC issuer, so new releases are not attested
+until a signing path exists.
 
 ## Post-deploy verification
 
@@ -128,12 +119,12 @@ catalog check, run `TOKITO_MCP_URL=https://mcp.tokito.dev ./scripts/smoke.sh`.
 Do not call a deployment complete until both the container healthcheck and the
 external protocol smoke test pass.
 
-The `public edge smoke` workflow repeats that credential-free production check
-hourly from a GitHub-hosted machine client. It resolves the latest immutable
-release version, verifies REST health, negotiates and closes a stateful MCP
-session, checks the complete tool catalog, and calls representative official,
-BOM-offer, and generated-symbol tools. A Cloudflare challenge, version drift,
-session break, missing tool, or invalid response fails visibly in Actions.
+The Buildkite `TASK=public-edge` schedule repeats that credential-free
+production check hourly. It resolves the latest immutable release version,
+verifies REST health, negotiates and closes a stateful MCP session, checks the
+complete tool catalog, and calls representative official, BOM-offer, and
+generated-symbol tools. A Cloudflare challenge, version drift, session break,
+missing tool, or invalid response fails the Buildkite build.
 Edge failures log only the HTTP status and safe `cf-ray`, `cf-mitigated`,
 `server`, and content-type response headers; challenge bodies are not retained
 or printed.
