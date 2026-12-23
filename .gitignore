@@ -12,6 +12,14 @@ target
 # Local diagnostic logs (never commit)
 *.log
 
+# Catalog pack / CI smoke / release staging (never commit)
+symbols.sqlite
+manifest.json
+ci-out/
+out/
+kicad-symbols/
+kicad-footprints.git/
+
 # Environment & secrets
 .env
 .env.*

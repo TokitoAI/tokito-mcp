@@ -1,0 +1,16 @@
+# Hourly production MCP protocol smoke — Buildkite equivalent of the retired
+# .github/workflows/public-edge.yml (schedule `17 * * * *` and workflow_dispatch).
+#
+# Uploaded only when a build is started with TASK=public-edge (manually or via
+# a Buildkite scheduled build). CI and release stay off this path so an hourly
+# smoke does not pay for a full Rust build.
+
+agents:
+  queue: "${TOKITO_CI_QUEUE:-linux}"
+
+steps:
+  - label: ":satellite: production MCP protocol"
+    command: .buildkite/steps/public-edge.sh
+    timeout_in_minutes: 5
+    concurrency_group: "tokito-mcp/public-edge"
+    concurrency: 1

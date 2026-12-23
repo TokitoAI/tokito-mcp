@@ -60,7 +60,7 @@ At least one symbol identifier is required:
 bash scripts/protocol-smoke.sh http://127.0.0.1:8090/mcp
 ```
 
-CI runs the protocol smoke inside the Docker job (`.github/workflows/ci.yml`).
+CI runs the protocol smoke inside the Docker health + MCP smoke check (`.buildkite/steps/docker-smoke.sh`).
 
 ## Implementation
 
