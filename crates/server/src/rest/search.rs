@@ -148,21 +148,21 @@ pub async fn find_compatible(
     }
     let limit = p.limit.unwrap_or(50).clamp(1, 200);
 
-    let conn = s.conn.clone();
-    let items: Vec<SymbolRef> = tokio::task::spawn_blocking(move || {
-        let c = conn.lock().unwrap_or_else(|p| p.into_inner());
-        search::find_compatible(
-            &c,
-            search::CompatibleOpts {
-                pins: p.pins,
-                fp_pattern: p.fp_pattern.as_deref(),
-                query: p.query.as_deref(),
-                limit,
-                lib_filter: p.lib.as_deref(),
-            },
-        )
-    })
-    .await??;
+    let items: Vec<SymbolRef> = s
+        .pool
+        .run(move |c| {
+            search::find_compatible(
+                c,
+                search::CompatibleOpts {
+                    pins: p.pins,
+                    fp_pattern: p.fp_pattern.as_deref(),
+                    query: p.query.as_deref(),
+                    limit,
+                    lib_filter: p.lib.as_deref(),
+                },
+            )
+        })
+        .await??;
 
     Ok(Json(CompatibleResponse {
         total: items.len(),
@@ -188,13 +188,11 @@ pub async fn part_offer_query(
     }
 
     let symbol_id = part_offer_query::symbol_id(&lib, &name);
-    let conn = s.conn.clone();
     let resolver = s.resolver.clone();
-    let resolved = tokio::task::spawn_blocking(move || {
-        let c = conn.lock().unwrap_or_else(|p| p.into_inner());
-        resolver.resolve(&c, &lib, &name)
-    })
-    .await??;
+    let resolved = s
+        .pool
+        .run(move |c| resolver.resolve(c, &lib, &name))
+        .await??;
     let response = part_offer_query::build_response(
         &symbol_id,
         p.value.as_deref(),
@@ -212,17 +210,15 @@ pub async fn list_symbols(
 ) -> Result<Json<ListResponse>, AppError> {
     check_len("lib", &lib, MAX_LIB_NAME_LEN)?;
     // Lowered from 2000 — audit flagged the previous cap as a 10x outlier
-    // that let a single client pull multi-MB JSON per request and hold the
-    // global mutex for the duration of the stream.
+    // that let a single client pull multi-MB JSON per request.
     let limit = p.limit.unwrap_or(200).clamp(1, 200);
     // Cap offset too so an attacker can't sweep ascending offsets to bust caches.
     let offset = p.offset.unwrap_or(0).min(50_000);
     let lib_filter = lib.clone();
 
-    let conn = s.conn.clone();
-    let (total, items): (u64, Vec<LibSymbol>) = tokio::task::spawn_blocking(move || {
-        let c = conn.lock().unwrap_or_else(|p| p.into_inner());
-
+    let (total, items): (u64, Vec<LibSymbol>) = s
+        .pool
+        .run(move |c| {
         let total: u64 = c.query_row(
             "SELECT COUNT(*) FROM symbol s JOIN lib l ON l.id = s.lib_id WHERE l.name = ?1",
             rusqlite::params![&lib_filter],
@@ -247,8 +243,8 @@ pub async fn list_symbols(
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok::<_, AppError>((total, items))
-    })
-    .await??;
+        })
+        .await??;
 
     Ok(Json(ListResponse {
         lib,

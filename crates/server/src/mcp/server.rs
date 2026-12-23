@@ -8,17 +8,19 @@
 //!   - `get_symbol_provenance(revision_id? | lib + name)`
 //!   - `list_libraries()`
 //!
-//! Tool handlers run heavy SQL inside `spawn_blocking` so the tokio runtime
-//! isn't held back by SQLite mutex acquisition. Generated symbols come from
-//! tokito-api through `AppState` (see `generated_api`).
+//! Tool handlers run SQL through the connection pool, off the async workers.
+//! Generated symbols come from tokito-api through `AppState` (see
+//! `generated_api`).
 
 use rmcp::{
-    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    handler::server::{router::tool::ToolRouter, tool::ToolCallContext, wrapper::Parameters},
     model::{
-        CallToolResult, ContentBlock, ErrorCode, ErrorData as McpError, Implementation,
-        ServerCapabilities, ServerConfig,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorCode,
+        ErrorData as McpError, Implementation, ServerCapabilities, ServerConfig,
     },
-    schemars, tool, tool_handler, tool_router, ServerHandler,
+    schemars,
+    service::RequestContext,
+    tool, tool_handler, tool_router, RoleServer, ServerHandler,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -28,7 +30,9 @@ use crate::{
     error::AppError,
     part_offer_query,
     state::{AppState, ProvenanceKey},
+    Slot,
 };
+use axum::http;
 
 use super::capped::CappedSessionManager;
 
@@ -55,6 +59,7 @@ pub fn build_mcp_service(
         config.allowed_hosts = hosts;
     }
     config.allowed_origins = allowed_origins;
+    config.max_request_body_bytes = crate::BODY_LIMIT_BYTES;
     StreamableHttpService::new(
         move || Ok(Tokito::new(state.clone())),
         Arc::new(CappedSessionManager::new(max_sessions)),
@@ -65,9 +70,6 @@ pub fn build_mcp_service(
 #[derive(Clone)]
 pub struct Tokito {
     state: AppState,
-    // Built by the `#[tool_router]` macro; field is referenced by the generated
-    // `tool_handler` impl, but the compiler can't see across the macro boundary.
-    #[allow(dead_code)]
     tool_router: ToolRouter<Tokito>,
 }
 
@@ -267,23 +269,24 @@ impl Tokito {
             check_len("lib", lib, MAX_LIB_NAME_LEN)?;
         }
         let limit = args.limit.unwrap_or(50).clamp(1, 200);
-        let conn = self.state.conn.clone();
-        let items = tokio::task::spawn_blocking(move || {
-            let c = conn.lock().unwrap_or_else(|p| p.into_inner());
-            search::find_compatible(
-                &c,
-                search::CompatibleOpts {
-                    pins: args.pins,
-                    fp_pattern: args.fp_pattern.as_deref(),
-                    query: args.query.as_deref(),
-                    limit,
-                    lib_filter: args.lib.as_deref(),
-                },
-            )
-        })
-        .await
-        .map_err(map_join)?
-        .map_err(map_sym)?;
+        let items = self
+            .state
+            .pool
+            .run(move |c| {
+                search::find_compatible(
+                    c,
+                    search::CompatibleOpts {
+                        pins: args.pins,
+                        fp_pattern: args.fp_pattern.as_deref(),
+                        query: args.query.as_deref(),
+                        limit,
+                        lib_filter: args.lib.as_deref(),
+                    },
+                )
+            })
+            .await
+            .map_err(map_join)?
+            .map_err(map_sym)?;
 
         let total = items.len();
         ok_json(&serde_json::json!({
@@ -422,14 +425,13 @@ impl Tokito {
                        MCU_*, Connector_*) before narrowing a search."
     )]
     async fn list_libraries(&self) -> Result<CallToolResult, McpError> {
-        let conn = self.state.conn.clone();
-        let libs = tokio::task::spawn_blocking(move || {
-            let c = conn.lock().unwrap_or_else(|p| p.into_inner());
-            search::list_libraries(&c)
-        })
-        .await
-        .map_err(map_join)?
-        .map_err(map_sym)?;
+        let libs = self
+            .state
+            .pool
+            .run(search::list_libraries)
+            .await
+            .map_err(map_join)?
+            .map_err(map_sym)?;
 
         ok_json(&libs)
     }
@@ -437,6 +439,23 @@ impl Tokito {
 
 #[tool_handler]
 impl ServerHandler for Tokito {
+    /// Replaces the macro's `call_tool` to keep the request's slot until the
+    /// tool returns.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let _slot = context
+            .extensions
+            .get::<http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<Slot>())
+            .cloned();
+        self.tool_router
+            .call(ToolCallContext::new(self, request, context))
+            .await
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("tokito-mcp", env!("CARGO_PKG_VERSION")))

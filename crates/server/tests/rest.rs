@@ -15,19 +15,16 @@ mod common;
 
 #[tokio::test]
 async fn footprint_endpoint_returns_only_an_exact_catalog_match() {
-    let state = common::fixture_app_state();
     let revision = "a".repeat(40);
     let digest = "b".repeat(64);
     let source = "(footprint \"Chip\")\n";
-    state
-        .conn
-        .lock()
-        .unwrap()
-        .execute(
+    let state = common::fixture_app_state_with(|conn| {
+        conn.execute(
             "INSERT INTO footprint_source VALUES ('Test', 'Chip', ?1, ?2, ?3)",
             rusqlite::params![revision, source, digest],
         )
         .unwrap();
+    });
     let app = build_app(state);
     for (path, status) in [
         ("/v1/footprints/Test/Chip", StatusCode::OK),
