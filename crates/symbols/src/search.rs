@@ -64,8 +64,9 @@ pub fn find_compatible(conn: &Connection, opts: CompatibleOpts<'_>) -> Result<Ve
 
 /// Runs a keyword query. Only FTS5 rejecting the syntax of a caller-written
 /// query becomes [`Error::InvalidQuery`](crate::Error::InvalidQuery) (a 400).
-/// Any other failure, such as a corrupt row, stays an internal fault (a 500)
-/// that is logged and never shown to the client.
+/// One that would cost too much is [`Error::QueryTooBroad`](crate::Error::QueryTooBroad),
+/// also a 400. Any other failure, such as a corrupt row, stays an internal
+/// fault (a 500) that is logged and never shown to the client.
 fn run_match_query(
     conn: &Connection,
     query: &str,
@@ -74,6 +75,9 @@ fn run_match_query(
 ) -> Result<Vec<SymbolRef>> {
     match fts5_query(query) {
         Some(expr) => {
+            if is_too_broad(&expr) {
+                return Err(crate::Error::QueryTooBroad);
+            }
             select(conn, Rows::Fts5(&expr), filters, limit.into(), |_, _| true).map_err(query_error)
         }
         None => Ok(plain_search(conn, query, filters, limit)?),
@@ -84,11 +88,13 @@ fn run_match_query(
 ///
 /// 1. the symbol whose `library:name` id is the whole query, ignoring case;
 /// 2. symbols whose whole name is the query (see [`NameQuery`]);
-/// 3. symbols containing every term as a whole token, best BM25 first;
-/// 4. if those leave room under `limit`, symbols containing every term, with
+/// 3. if there is none and the query is one word, the symbols whose name stands
+///    for that full part number (see [`PartNumber`]);
+/// 4. symbols containing every term as a whole token, best BM25 first;
+/// 5. if those leave room under `limit`, symbols containing every term, with
 ///    longer terms matching as prefixes (see [`match_all`]), best BM25 first;
-/// 5. if there is still nothing, the symbols whose name stands for the full
-///    part number in the query (see [`PartNumber`]).
+/// 6. if there is still nothing and the query is several words, the symbols
+///    whose name stands for the longest part number among them.
 ///
 /// A query the index tokenizer finds no term in (`_`, `Ⓐ`) matches nothing.
 fn plain_search(
@@ -118,6 +124,11 @@ fn plain_search(
         tier.sort_by_cached_key(|row| row.name.to_lowercase() != typed);
         rows.extend(tier.into_iter().filter(|row| seen.insert(row_key(row))));
     }
+    let one_word = !query.trim().contains(char::is_whitespace);
+    if rows.is_empty() && one_word {
+        rows = find_by_part_number(conn, query, filters)?;
+        seen.extend(rows.iter().map(row_key));
+    }
     let named = rows.len();
 
     for prefix in [false, true] {
@@ -130,7 +141,7 @@ fn plain_search(
         let tier = select(conn, Rows::Plain(&expr), filters, limit.into(), |_, _| true)?;
         rows.extend(tier.into_iter().filter(|row| seen.insert(row_key(row))));
     }
-    if rows.is_empty() {
+    if rows.is_empty() && !one_word {
         rows = find_by_part_number(conn, query, filters)?;
     }
     rows.truncate(limit_rows);
@@ -160,8 +171,11 @@ fn find_by_id(
     )
 }
 
-/// The symbols whose name stands for the longest part number in `query`,
-/// those with the fewest wildcards first.
+/// The symbols whose name stands for the longest part number in `query`, those
+/// that assume the least about it first.
+///
+/// A name is dropped when its library has a closer one: `MCP6L01x-xOT` does not
+/// stand for `MCP6L01R-EOT` next to `MCP6L01Rx-xOT`, which has other pins.
 fn find_by_part_number(
     conn: &Connection,
     query: &str,
@@ -170,15 +184,41 @@ fn find_by_part_number(
     let Some(part) = PartNumber::longest_in(query) else {
         return Ok(Vec::new());
     };
-    let mut rows = select(
+    let rows = select(
         conn,
         Rows::Plain(&part.candidates()),
         filters,
         NO_LIMIT,
-        |_, name| part.wildcards_in(name).is_some(),
+        |lib, name| part.may_be_in(lib) && part.closer_starts(name).is_some(),
     )?;
-    rows.sort_by_cached_key(|row| part.wildcards_in(&row.name));
-    Ok(rows)
+    let mut matches: Vec<(Vec<String>, SymbolRef)> = rows
+        .into_iter()
+        .filter_map(|row| Some((part.closer_starts(&row.name)?, row)))
+        .collect();
+
+    let starts: HashSet<&String> = matches.iter().flat_map(|(starts, _)| starts).collect();
+    if !starts.is_empty() {
+        let starts: Vec<String> = starts
+            .into_iter()
+            .map(|start| format!("^{}*", quote(start)))
+            .collect();
+        // Unfiltered: a closer name counts even if the caller filtered it out.
+        let closer = select(
+            conn,
+            Rows::Plain(&format!("name : ({})", starts.join(" OR "))),
+            &Filters::default(),
+            NO_LIMIT,
+            |_, _| true,
+        )?;
+        matches.retain(|(starts, row)| {
+            !closer.iter().any(|other| {
+                let name = other.name.to_lowercase();
+                other.lib == row.lib && starts.iter().any(|start| name.starts_with(start))
+            })
+        });
+    }
+    matches.sort_by_key(|(starts, _)| starts.len());
+    Ok(matches.into_iter().map(|(_, row)| row).collect())
 }
 
 fn row_key(row: &SymbolRef) -> (String, String) {
@@ -341,8 +381,11 @@ fn name_key(name: &str) -> String {
 /// KiCad writes a lowercase `x` in such a name for "any character":
 /// `STM32F103C8Tx` stands for `STM32F103C8T6`.
 struct PartNumber<'a> {
-    /// The number as typed and, if it ends in one, without its packing suffix.
-    spellings: Vec<&'a str>,
+    /// The library in front of the number, as in `MCU_ST_STM32F1:STM32F103C8T6`.
+    lib: Option<&'a str>,
+    typed: &'a str,
+    /// The number without its packing suffix, if it ends in one.
+    unpacked: Option<&'a str>,
 }
 
 /// Endings that say how a part is packed or plated, not which part it is.
@@ -356,63 +399,94 @@ const PACKING_SUFFIXES: [&str; 14] = [
 impl<'a> PartNumber<'a> {
     /// The fewest characters in a typed part number.
     const MIN_CHARS: usize = 6;
-    /// Longer than any name in the catalog.
-    const MAX_CHARS: usize = 64;
+    /// The most characters and terms in one. No KiCad name is longer or has
+    /// more, and each adds to the cost of [`candidates`](Self::candidates).
+    const MAX_CHARS: usize = 50;
+    const MAX_TERMS: usize = 10;
     /// The fewest characters that must match before a wildcard.
     const MIN_LITERAL: usize = 5;
 
     /// The longest word of `query` that looks like a part number: letters and
     /// digits, maybe with separators between them.
     fn longest_in(query: &'a str) -> Option<Self> {
-        let word = query
+        let (lib, typed) = query
             .split(|c: char| c.is_whitespace() || c.is_control())
-            .map(|word| word.rsplit(':').next().unwrap_or(word))
-            .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
-            .filter(|word| {
-                (Self::MIN_CHARS..=Self::MAX_CHARS).contains(&word.chars().count())
-                    && word.contains(char::is_alphabetic)
-                    && word.contains(char::is_numeric)
+            .map(|word| {
+                let word = trim_separators(word);
+                match word.rsplit_once(':') {
+                    Some((lib, number)) => (Some(lib), trim_separators(number)),
+                    None => (None, word),
+                }
+            })
+            .filter(|(_, number)| {
+                (Self::MIN_CHARS..=Self::MAX_CHARS).contains(&number.chars().count())
+                    && number.contains(char::is_alphabetic)
+                    && number.contains(char::is_numeric)
+                    && count_terms(number) <= Self::MAX_TERMS
             })
             .rev()
-            .max_by_key(|word| word.chars().count())?;
-        let unpacked = PACKING_SUFFIXES.iter().find_map(|suffix| {
-            let (part, end) = word.split_at_checked(word.len().checked_sub(suffix.len())?)?;
-            end.eq_ignore_ascii_case(suffix).then_some(part)
-        });
+            .max_by_key(|(_, number)| number.chars().count())?;
+        let unpacked = PACKING_SUFFIXES
+            .iter()
+            .find_map(|suffix| strip_suffix_ignore_case(typed, suffix))
+            .or_else(|| Self::without_bare_reel(typed));
         Some(Self {
-            spellings: std::iter::once(word).chain(unpacked).collect(),
+            lib,
+            typed,
+            unpacked,
         })
     }
 
-    /// An FTS5 expression for the names [`wildcards_in`](Self::wildcards_in)
+    /// `number` without a `TR` that no separator sets off. After a letter the
+    /// `T` can belong to a package code (`TC2014-3.3VxCTTR`), so it stays.
+    fn without_bare_reel(number: &str) -> Option<&str> {
+        strip_suffix_ignore_case(number, "TR").filter(|part| part.ends_with(char::is_numeric))
+    }
+
+    /// Whether the query allows a symbol of the library `lib`.
+    fn may_be_in(&self, lib: &str) -> bool {
+        self.lib
+            .is_none_or(|typed| typed.to_lowercase() == lib.to_lowercase())
+    }
+
+    /// An FTS5 expression for the names [`closer_starts`](Self::closer_starts)
     /// can accept: the number itself, and every start of it followed by an `x`.
     /// Spelling out the `x` keeps the rest of a large family from being read.
     fn candidates(&self) -> String {
         let mut starts = Vec::new();
-        for part in &self.spellings {
+        // The unpacked number is a start of the typed one.
+        for (end, _) in self.typed.char_indices().skip(Self::MIN_LITERAL) {
+            starts.push(format!("^{}*", quote(&format!("{}x", &self.typed[..end]))));
+        }
+        for part in std::iter::once(self.typed).chain(self.unpacked) {
             starts.push(format!("^{}", quote(part)));
-            for (end, _) in part.char_indices().skip(Self::MIN_LITERAL) {
-                starts.push(format!("^{}*", quote(&format!("{}x", &part[..end]))));
-            }
         }
         format!("name : ({})", starts.join(" OR "))
     }
 
-    /// How many wildcards make `name` stand for this part number, or `None` if
-    /// it does not. Every other character has to be the same, ignoring case:
-    /// a wrong part in a schematic is worse than no result.
-    fn wildcards_in(&self, name: &str) -> Option<usize> {
+    /// `None` if `name` does not stand for this part number. Otherwise the
+    /// lowercase starts of the names that would be closer to it, one for each
+    /// thing the match assumes: that a wildcard covers the character typed
+    /// there, or that a bare `TR` is packing.
+    ///
+    /// Every other character has to be the same, ignoring case: a wrong part in
+    /// a schematic is worse than no result.
+    fn closer_starts(&self, name: &str) -> Option<Vec<String>> {
         let name: Vec<char> = name.chars().collect();
-        self.spellings
-            .iter()
-            .find_map(|part| Self::wildcards_between(part, &name))
+        Self::starts_past_wildcards(self.typed, &name).or_else(|| {
+            let mut starts = Self::starts_past_wildcards(self.unpacked?, &name)?;
+            if Self::without_bare_reel(self.typed) == self.unpacked {
+                starts.push(self.typed.to_lowercase());
+            }
+            Some(starts)
+        })
     }
 
-    fn wildcards_between(part: &str, name: &[char]) -> Option<usize> {
+    fn starts_past_wildcards(part: &str, name: &[char]) -> Option<Vec<String>> {
         if part.chars().count() != name.len() {
             return None;
         }
-        let mut wildcards = 0;
+        let mut starts = Vec::new();
         for (i, typed) in part.chars().enumerate() {
             if typed.to_lowercase().eq(name[i].to_lowercase()) {
                 continue;
@@ -425,10 +499,27 @@ impl<'a> PartNumber<'a> {
             if typed.is_numeric() && name[i - 1].is_numeric() {
                 return None;
             }
-            wildcards += 1;
+            let start: String = name[..i].iter().chain([&typed]).collect();
+            starts.push(start.to_lowercase());
         }
-        Some(wildcards)
+        Some(starts)
     }
+}
+
+fn trim_separators(word: &str) -> &str {
+    word.trim_matches(|c: char| !c.is_alphanumeric())
+}
+
+fn strip_suffix_ignore_case<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
+    let (rest, end) = text.split_at_checked(text.len().checked_sub(suffix.len())?)?;
+    end.eq_ignore_ascii_case(suffix).then_some(rest)
+}
+
+/// About how many terms [`tokenize`] finds in `text`, without asking FTS5.
+fn count_terms(text: &str) -> usize {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|term| !term.is_empty())
+        .count()
 }
 
 /// Whether the character at `i` is an `x` for "any character". It is a letter
@@ -498,6 +589,22 @@ fn is_query_syntax_error(e: &rusqlite::Error) -> bool {
             _,
         )
     )
+}
+
+/// The most terms in a query written in FTS5 syntax, not counting operators.
+const MAX_FTS5_TERMS: usize = 32;
+
+/// Whether an FTS5 expression would hold the catalog for too long. FTS5 reads
+/// every row of every term, even of one repeated, and a prefix has the most.
+fn is_too_broad(expr: &str) -> bool {
+    // Every other piece is inside a string, where a `*` or `AND` is only text.
+    let syntax = || expr.split('"').step_by(2);
+    let prefixes = syntax().flat_map(|text| text.matches('*')).count();
+    let operators = syntax()
+        .flat_map(|text| text.split(|c: char| !c.is_alphanumeric()))
+        .filter(|word| is_operator(word))
+        .count();
+    prefixes > MAX_PREFIX_TERMS || count_terms(expr) - operators > MAX_FTS5_TERMS
 }
 
 /// The columns of `symbol_fts`, the only names FTS5 accepts in a column filter.

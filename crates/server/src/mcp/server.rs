@@ -513,8 +513,9 @@ fn ok_json<T: Serialize>(v: &T) -> Result<CallToolResult, McpError> {
 
 fn map_sym(e: tokito_symbols::Error) -> McpError {
     match &e {
-        // Client-safe: tells them the symbol they asked for doesn't exist.
-        tokito_symbols::Error::SymbolNotFound { .. } => {
+        // Client-safe: the symbol they asked for doesn't exist, or their query
+        // is too expensive to run.
+        tokito_symbols::Error::SymbolNotFound { .. } | tokito_symbols::Error::QueryTooBroad => {
             McpError::new(ErrorCode::INVALID_PARAMS, e.to_string(), None)
         }
         // Client-safe: the caller's `query` isn't valid FTS5 syntax — a

@@ -391,3 +391,16 @@ async fn search_symbols_tool_rejects_malformed_query_with_invalid_params() {
         "must not leak the raw rusqlite/FTS5 detail to the client: {msg}"
     );
 }
+
+#[tokio::test]
+async fn search_symbols_tool_rejects_too_broad_query_with_invalid_params() {
+    let app = build_app(common::fixture_app_state());
+    let sid = open_session_on(&app).await;
+    let query = vec!["a*"; 85].join(" ");
+    let msg = call_tool(&app, &sid, 2, "search_symbols", json!({ "query": query })).await;
+    assert_eq!(msg["error"]["code"], -32602, "{msg}");
+    assert_eq!(
+        msg["error"]["message"],
+        "search query has too many terms or `*` prefixes"
+    );
+}
