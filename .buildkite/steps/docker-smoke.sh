@@ -19,6 +19,12 @@ image="${TOKITO_MCP_SMOKE_IMAGE:-tokito-mcp:ci-${BUILDKITE_BUILD_NUMBER:-local}-
 container="tokito-mcp-ci-${BUILDKITE_BUILD_NUMBER:-local}-${BUILDKITE_RETRY_COUNT:-0}-$$"
 wrong_blake3="$(printf '0%.0s' {1..64})"
 skip_download="${TOKITO_MCP_SMOKE_SKIP_DOWNLOAD:-0}"
+# Only the CI tag this script builds is ours to delete. Release publish passes
+# TOKITO_MCP_SMOKE_IMAGE=tokito-mcp:release and still needs that image after.
+remove_ci_image=0
+if [ -z "${TOKITO_MCP_SMOKE_IMAGE:-}" ]; then
+  remove_ci_image=1
+fi
 
 # Short-lived GitHub App token on the agent; local runs can use an existing
 # `gh` login. The token never appears in argv.
@@ -34,6 +40,9 @@ cleanup() {
       docker logs "$container" || true
     fi
     docker rm --force "$container" >/dev/null 2>&1 || true
+  fi
+  if [ "$remove_ci_image" = 1 ]; then
+    docker rmi "$image" >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT

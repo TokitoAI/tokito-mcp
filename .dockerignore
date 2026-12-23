@@ -1,4 +1,6 @@
 target/
+ci-out/
+out/
 .git/
 .github/
 .idea/

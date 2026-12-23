@@ -99,9 +99,19 @@ the catalog:
 sha256sum -c SHA256SUMS
 ```
 
-GitHub/Sigstore attestations previously used GitHub Actions OIDC. Buildkite
-Linux agents have no GitHub OIDC issuer, so new releases are not attested
-until a signing path exists.
+That check only proves the downloaded files match the checksums published
+beside them. It is not tamper-proofing: anyone who can replace the release
+assets can replace `SHA256SUMS` too.
+
+Release images are pushed with BuildKit provenance and SBOM attestations
+(`docker buildx build --provenance=true --sbom=true`). Those attestations need
+no GitHub OIDC. GitHub/Sigstore attestations previously used GitHub Actions
+OIDC. Buildkite Linux agents have no GitHub OIDC issuer, so new releases are
+not Sigstore-attested until a signing path exists.
+
+Release tags must be `vMAJOR.MINOR.PATCH`. The retired GitHub Actions trigger
+`v*.*.*` also matched pre-release tags such as `v1.2.3-rc1`; Buildkite still
+rejects those.
 
 ## Post-deploy verification
 
