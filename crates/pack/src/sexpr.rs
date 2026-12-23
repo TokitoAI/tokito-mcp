@@ -22,6 +22,8 @@ pub enum ParseError {
     UnbalancedClose(usize),
     #[error("unterminated string starting at byte {0}")]
     UnterminatedString(usize),
+    #[error("invalid UTF-8 in string starting at byte {0}")]
+    InvalidUtf8(usize),
     #[error("trailing garbage after root expression at byte {0}")]
     Trailing(usize),
     #[error("nesting too deep (exceeded {MAX_DEPTH}) at byte {0}")]
@@ -84,31 +86,30 @@ fn parse_str(b: &[u8], cur: &mut usize) -> Result<String, ParseError> {
     let start = *cur;
     debug_assert_eq!(b[*cur], b'"');
     *cur += 1;
-    let mut out = String::new();
+    let mut out = Vec::new();
     while *cur < b.len() {
-        let c = b[*cur];
-        if c == b'\\' {
-            if *cur + 1 >= b.len() {
-                return Err(ParseError::UnterminatedString(start));
+        match b[*cur] {
+            b'\\' => {
+                let Some(&esc) = b.get(*cur + 1) else {
+                    return Err(ParseError::UnterminatedString(start));
+                };
+                // KiCad escapes: \\ \" \n \r \t. Anything else passes through.
+                out.push(match esc {
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    other => other,
+                });
+                *cur += 2;
             }
-            // KiCad escapes: \\ \" \n \r \t — anything else passes through
-            let esc = b[*cur + 1];
-            let pushed = match esc {
-                b'n' => '\n',
-                b'r' => '\r',
-                b't' => '\t',
-                b'"' => '"',
-                b'\\' => '\\',
-                other => other as char,
-            };
-            out.push(pushed);
-            *cur += 2;
-        } else if c == b'"' {
-            *cur += 1;
-            return Ok(out);
-        } else {
-            out.push(c as char);
-            *cur += 1;
+            b'"' => {
+                *cur += 1;
+                return String::from_utf8(out).map_err(|_| ParseError::InvalidUtf8(start));
+            }
+            c => {
+                out.push(c);
+                *cur += 1;
+            }
         }
     }
     Err(ParseError::UnterminatedString(start))
@@ -204,6 +205,15 @@ mod tests {
         let s = parse(r#"(p "with \"quotes\" and \\slash")"#).unwrap();
         let v = s.as_list().unwrap()[1].as_str_node().unwrap();
         assert_eq!(v, "with \"quotes\" and \\slash");
+    }
+
+    #[test]
+    fn multibyte_text_in_strings_is_preserved() {
+        for text in ["nV/√Hz, ±5V, 10µA, 45°, 电阻", r"\√Hz"] {
+            let s = parse(&format!("(p \"{text}\")")).unwrap();
+            let v = s.as_list().unwrap()[1].as_str_node().unwrap();
+            assert_eq!(v, text.trim_start_matches('\\'));
+        }
     }
 
     #[test]
