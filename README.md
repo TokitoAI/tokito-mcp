@@ -149,7 +149,7 @@ All under `/v1`, all JSON:
 | `GET /v1/manifest` | `{schema_version, source_commit, generator_version, symbol_count, lib_count, generated_at, generated}`. `generated` is `{configured, api_reachable, last_ok_at, degraded_total}`: whether the API is configured, the outcome of the most recent API call (`null` before the first), the time of the last successful call, and how many requests have been degraded or failed by the API since start. |
 | `GET /v1/libraries` | `[{lib, symbol_count}, …]` |
 | `GET /v1/libraries/:lib/symbols?limit&offset` | Paginated symbol list |
-| `GET /v1/search?q=&limit=&lib=` | Merged search, as `search_symbols` (`bad_request` on an empty query, or one in FTS5 syntax with over 8 `*` prefixes or 32 terms) |
+| `GET /v1/search?q=&limit=&lib=` | Merged search, as `search_symbols` (`bad_request` on an empty query, or one in FTS5 syntax with over 4 `*` prefixes or 16 terms) |
 | `GET /v1/symbols/:lib/:name` | Full symbol with extends resolved (404 if missing; 503 `generated_unavailable` for a `generated:` library while tokito-api is down) |
 | `GET /v1/compatible?pins=&fp_pattern=&query=&limit=` | Pin+footprint filter (`bad_request` if no filter) |
 | `GET /v1/part-offer-query?symbol_id=&value=&package=&market=` | Distributor-search procurement hint for a catalog symbol; use `lib=&name=` instead of `symbol_id=` if preferred. See [`docs/BOM_OFFERS.md`](docs/BOM_OFFERS.md). |
