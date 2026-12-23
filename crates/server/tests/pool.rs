@@ -138,3 +138,73 @@ fn a_cancelled_query_that_has_not_started_never_runs() {
         assert!(!ran.load(Ordering::SeqCst));
     });
 }
+
+/// Runs for seconds, long enough to tell an interrupt from a finished query.
+const SLOW_SQL: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) \
+                        SELECT COUNT(*) FROM (SELECT x FROM c LIMIT 30000000)";
+
+fn count(conn: &rusqlite::Connection, sql: &str) -> rusqlite::Result<i64> {
+    conn.query_row(sql, [], |r| r.get(0))
+}
+
+/// The caller leaves between two statements, when SQLite has none running.
+#[tokio::test]
+async fn a_dropped_query_is_interrupted_even_between_statements() {
+    let state = common::fixture_app_state();
+    let (inside, entered) = tokio::sync::oneshot::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let (report, outcome) = tokio::sync::oneshot::channel();
+    let mut query = Box::pin(state.pool.run(move |conn| {
+        count(conn, "SELECT COUNT(*) FROM symbol").unwrap();
+        inside.send(()).unwrap();
+        let _ = released.recv_timeout(STUCK);
+        let _ = report.send(count(conn, SLOW_SQL));
+    }));
+    tokio::select! {
+        _ = &mut query => panic!("the query was not held"),
+        entered = entered => entered.unwrap(),
+    }
+    drop(query);
+    release.send(()).unwrap();
+
+    let outcome = tokio::time::timeout(STUCK, outcome)
+        .await
+        .expect("the dropped query kept running")
+        .unwrap();
+    assert_eq!(
+        outcome.unwrap_err().sqlite_error_code(),
+        Some(rusqlite::ErrorCode::OperationInterrupted)
+    );
+}
+
+#[tokio::test]
+async fn a_late_cancel_never_interrupts_the_next_user() {
+    let pool = Pool::new(vec![rusqlite::Connection::open_in_memory().unwrap()]);
+    // Started, finished on its thread, and never polled again.
+    let mut finished = Box::pin(pool.run(|_| ()));
+    assert!(futures::poll!(&mut finished).is_pending());
+
+    let (inside, entered) = tokio::sync::oneshot::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let next = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            pool.run(move |conn| {
+                let mut stmt = conn.prepare("VALUES (1), (2)").unwrap();
+                let mut rows = stmt.query([]).unwrap();
+                rows.next().unwrap();
+                inside.send(()).unwrap();
+                let _ = released.recv_timeout(STUCK);
+                rows.next().map(|row| row.is_some())
+            })
+            .await
+        }
+    });
+    tokio::time::timeout(STUCK, entered)
+        .await
+        .expect("the connection never came free")
+        .unwrap();
+    drop(finished);
+    release.send(()).unwrap();
+    assert_eq!(next.await.unwrap().unwrap(), Ok(true));
+}

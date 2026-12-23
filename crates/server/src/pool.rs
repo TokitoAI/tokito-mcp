@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, InterruptHandle};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinError, JoinHandle};
 
@@ -44,12 +44,56 @@ impl Drop for Lease {
     }
 }
 
-/// Unschedules a blocking task that has not started when its caller goes away.
-struct AbortOnDrop<T>(JoinHandle<T>);
+/// What a query's caller and its blocking task share.
+#[derive(Default)]
+struct Query {
+    cancelled: bool,
+    /// Set only while this query owns its connection, so an interrupt can never
+    /// reach the connection's next user.
+    running: Option<InterruptHandle>,
+}
 
-impl<T> Drop for AbortOnDrop<T> {
+fn lock(query: &Mutex<Query>) -> MutexGuard<'_, Query> {
+    query.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Held by the caller. A caller that goes away unschedules its query, or
+/// interrupts it if it is already running.
+struct Caller<T> {
+    task: JoinHandle<T>,
+    query: Arc<Mutex<Query>>,
+}
+
+impl<T> Drop for Caller<T> {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
+        let mut query = lock(&self.query);
+        query.cancelled = true;
+        // Interrupt under the lock: the task cannot give up the connection meanwhile.
+        if let Some(handle) = &query.running {
+            handle.interrupt();
+        }
+    }
+}
+
+/// Held by the blocking task while it uses the connection.
+struct Running<'a>(&'a Mutex<Query>);
+
+impl<'a> Running<'a> {
+    /// `None` if the caller has already gone.
+    fn start(query: &'a Mutex<Query>, handle: InterruptHandle) -> Option<Self> {
+        let mut state = lock(query);
+        if state.cancelled {
+            return None;
+        }
+        state.running = Some(handle);
+        Some(Self(query))
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        lock(self.0).running = None;
     }
 }
 
@@ -77,7 +121,8 @@ impl Pool {
     }
 
     /// Run `query` on a free connection, off the async workers. A panic in
-    /// `query` comes back as a [`JoinError`].
+    /// `query` comes back as a [`JoinError`]. Dropping the returned future
+    /// interrupts a `query` that is already running.
     pub async fn run<T: Send + 'static>(
         &self,
         query: impl FnOnce(&Connection) -> T + Send + 'static,
@@ -94,16 +139,26 @@ impl Pool {
             pool: self.inner.clone(),
             _permit: permit,
         };
-        let mut task = AbortOnDrop(tokio::task::spawn_blocking(move || {
+        let state = Arc::new(Mutex::new(Query::default()));
+        let shared = state.clone();
+        let task = tokio::task::spawn_blocking(move || {
             // Borrow the whole lease so the closure owns it, not just `conn`.
             let lease = &lease;
-            query(
-                lease
-                    .conn
-                    .as_ref()
-                    .expect("a permit guarantees an idle connection"),
-            )
-        }));
-        (&mut task.0).await
+            let conn = lease
+                .conn
+                .as_ref()
+                .expect("a permit guarantees an idle connection");
+            // SQLite forgets an interrupt once no statement is running. This
+            // one stays unfinished, so an interrupt that lands before or between
+            // the statements of `query` still stops them.
+            let mut open = conn.prepare_cached("SELECT 1").expect("SELECT 1 prepares");
+            let mut open = open.query([]).expect("SELECT 1 runs");
+            open.next().expect("SELECT 1 returns a row");
+            let _running = Running::start(&shared, conn.get_interrupt_handle())?;
+            Some(query(conn))
+        });
+        let mut caller = Caller { task, query: state };
+        let output = (&mut caller.task).await?;
+        Ok(output.expect("only a dropped caller cancels its query"))
     }
 }
