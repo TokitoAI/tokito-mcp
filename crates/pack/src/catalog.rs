@@ -6,7 +6,7 @@ use tokito_symbols::MAX_EXTENDS_DEPTH;
 
 use crate::{
     ingest::Ingested,
-    kicad::{ParsedPin, ParsedSymbol},
+    kicad::{ParsedGraphic, ParsedGraphicKind, ParsedPin, ParsedSymbol},
     sources::SourceSpec,
 };
 
@@ -175,20 +175,48 @@ fn pin_name(pin: &ParsedPin) -> &str {
 /// Pins and graphics in a form that compares equal for the same drawing.
 /// `None` when there is nothing to compare.
 fn drawing(symbol: &ParsedSymbol) -> Option<Vec<String>> {
+    // Number 0 means every unit, or every body style. With only one of them, 0
+    // and 1 draw the same.
+    let one_unit = symbol.units.iter().all(|&(unit, _)| unit <= 1);
+    let one_style = symbol.units.iter().all(|&(_, style)| style <= 1);
+    let block = |unit, style| {
+        (
+            if one_unit { 1 } else { unit },
+            if one_style { 1 } else { style },
+        )
+    };
     let pins = symbol.pins.iter().map(|pin| {
         let name = pin_name(pin).to_owned();
+        let (unit, body_style) = block(pin.unit, pin.body_style);
         format!(
             "{:?}",
             ParsedPin {
                 name,
+                unit,
+                body_style,
                 ..pin.clone()
             }
         )
     });
-    let graphics = symbol.graphics.iter().map(|g| format!("{g:?}"));
+    let visible = symbol.graphics.iter().filter(|g| !is_empty_text(g));
+    let graphics = visible.map(|g| {
+        let (unit, body_style) = block(g.unit, g.body_style);
+        format!(
+            "{:?}",
+            ParsedGraphic {
+                unit,
+                body_style,
+                ..g.clone()
+            }
+        )
+    });
     let mut parts: Vec<_> = pins.chain(graphics).collect();
     parts.sort();
     (!parts.is_empty()).then_some(parts)
+}
+
+fn is_empty_text(graphic: &ParsedGraphic) -> bool {
+    matches!(&graphic.kind, ParsedGraphicKind::Text { content, .. } if content.is_empty())
 }
 
 /// Alternate body styles whose pin numbers or names differ from the primary
@@ -418,6 +446,46 @@ mod tests {
         );
         let copies = &catalog.findings.kicad_copies;
         assert_eq!(copies, &["Other:COPY", "Other:COPY_D"]);
+    }
+
+    #[test]
+    fn a_copy_stored_in_other_blocks_or_with_empty_text_is_still_a_copy() {
+        const BOX: &str = "(rectangle (start 0 0) (end 5 5))";
+        const PIN: &str = r#"(pin passive line (at 0 0 0) (length 1) (name "A") (number "1"))"#;
+        let symbol = |name: &str, blocks: &[(&str, &str)]| {
+            let blocks = blocks.iter();
+            let blocks: String = blocks
+                .map(|(block, body)| format!(r#"(symbol "{name}_{block}" {body})"#))
+                .collect();
+            format!(r#"(symbol "{name}" {blocks})"#)
+        };
+        let both = format!("{BOX} {PIN}");
+        let official = [
+            symbol("ONE", &[("0_1", BOX), ("1_1", PIN)]),
+            symbol("TWO_UNITS", &[("0_1", BOX), ("1_1", PIN), ("2_1", PIN)]),
+            symbol("TWO_STYLES", &[("1_0", BOX), ("1_1", PIN), ("1_2", PIN)]),
+        ]
+        .concat();
+        let empty_text = format!(r#"{both} (text "" (at 0 0 0))"#);
+        let real_text = format!(r#"{both} (text "+" (at 0 0 0))"#);
+        let other_lib = [
+            symbol("COPY_BOX_IN_1", &[("1_1", &both)]),
+            symbol("COPY_EMPTY_TEXT", &[("1_1", &empty_text)]),
+            symbol("COPY_PIN_IN_0", &[("0_1", &both)]),
+            symbol("COPY_STYLE_0", &[("1_0", &both)]),
+            symbol("TEXT", &[("1_1", &real_text)]),
+            symbol("BOX_IN_1_OF_2_UNITS", &[("1_1", &both), ("2_1", PIN)]),
+            symbol("BOX_IN_1_OF_2_STYLES", &[("1_1", &both), ("1_2", PIN)]),
+        ]
+        .concat();
+        let mut other = source("other", false);
+        other.license = "CC-BY-SA-4.0".into();
+        let sources = [source("official", false), other];
+        let parsed = vec![items("Official", &official), items("Other", &other_lib)];
+        assert_eq!(
+            assemble(&sources, parsed).findings.kicad_copies,
+            ["BOX_IN_1", "EMPTY_TEXT", "PIN_IN_0", "STYLE_0"].map(|n| format!("Other:COPY_{n}"))
+        );
     }
 
     #[test]

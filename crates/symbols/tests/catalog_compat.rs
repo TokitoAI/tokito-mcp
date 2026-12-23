@@ -156,7 +156,8 @@ fn an_id_the_previous_release_had_retired_must_stay() {
     assert_eq!(found.lost, ["Device:R_Old"]);
 }
 
-/// Run scripts/previous-catalog.sh for `tag` with a `gh` that lists `releases`.
+/// Run scripts/previous-catalog.sh for `tag` with a `gh` that lists `releases`
+/// and finds no catalog in v0.9.9. Returns what it printed, or its error.
 #[cfg(unix)]
 fn previous_release(tag: &str, releases: &str) -> (bool, String) {
     use std::os::unix::fs::PermissionsExt;
@@ -165,7 +166,8 @@ fn previous_release(tag: &str, releases: &str) -> (bool, String) {
     let gh = dir.path().join("gh");
     let stub = format!(
         "#!/bin/sh\ncase \"$1\" in api) {releases};; \
-         release) for a; do last=$a; done; echo \"$3\" > \"$last\";; esac\n"
+         release) [ \"$3\" != v0.9.9 ] || exit 1; \
+         for a; do last=$a; done; echo \"$3\" > \"$last\";; esac\n"
     );
     std::fs::write(&gh, stub).unwrap();
     std::fs::set_permissions(&gh, PermissionsExt::from_mode(0o755)).unwrap();
@@ -188,7 +190,11 @@ fn previous_release(tag: &str, releases: &str) -> (bool, String) {
     let printed = String::from_utf8(output.stdout).unwrap();
     let downloaded = std::fs::read_to_string(&file).unwrap_or_default();
     assert_eq!(printed, downloaded, "prints the release it downloaded");
-    (output.status.success(), printed.trim().to_owned())
+    if output.status.success() {
+        (true, printed.trim().to_owned())
+    } else {
+        (false, String::from_utf8(output.stderr).unwrap())
+    }
 }
 
 #[cfg(unix)]
@@ -204,4 +210,7 @@ fn the_previous_release_is_the_newest_other_one() {
         !found("v0.3.0", "exit 1").0,
         "an error is not \"no release\""
     );
+    let (ok, error) = found("v1.0.0", "printf 'v0.9.8\\nv0.9.9\\n'");
+    assert!(!ok, "v0.9.8 lacks the ids v0.9.9 added");
+    assert!(error.contains("release v0.9.9"), "{error}");
 }
