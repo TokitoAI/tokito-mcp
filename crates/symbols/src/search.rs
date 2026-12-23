@@ -3,10 +3,10 @@
 //! `source = official`; generated symbols are searched in tokito-api and
 //! merged by the server.
 
-use std::collections::HashSet;
+use std::{cell::OnceCell, collections::HashSet};
 
 use rusqlite::{types::ToSql, Connection, Row};
-use unicode_normalization::char::is_combining_mark;
+use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
 use crate::{
     model::{Source, SymbolRef},
@@ -33,9 +33,9 @@ pub struct CompatibleOpts<'a> {
     pub lib_filter: Option<&'a str>,
 }
 
-/// Keyword search. A query written in FTS5 syntax (see [`has_fts5_syntax`])
-/// reaches FTS5 untouched and ranks by BM25. Any other text is a plain query
-/// and ranks as described on [`plain_search`].
+/// Keyword search. A query written in FTS5 syntax (see [`fts5_query`]) goes to
+/// FTS5 and ranks by BM25. Any other text is a plain query and ranks as
+/// described on [`plain_search`].
 pub fn search(conn: &Connection, opts: SearchOpts<'_>) -> Result<Vec<SymbolRef>> {
     let filters = Filters {
         lib: opts.lib_filter,
@@ -57,7 +57,7 @@ pub fn find_compatible(conn: &Connection, opts: CompatibleOpts<'_>) -> Result<Ve
             Rows::All,
             &filters,
             opts.limit.into(),
-            |_| true,
+            |_, _| true,
         )?),
     }
 }
@@ -72,60 +72,112 @@ fn run_match_query(
     filters: &Filters<'_>,
     limit: u32,
 ) -> Result<Vec<SymbolRef>> {
-    if has_fts5_syntax(query) {
-        select(conn, Rows::Fts5(query), filters, limit.into(), |_| true).map_err(query_error)
-    } else {
-        Ok(plain_search(conn, query, filters, limit)?)
+    match fts5_query(query) {
+        Some(expr) => {
+            select(conn, Rows::Fts5(&expr), filters, limit.into(), |_, _| true).map_err(query_error)
+        }
+        None => Ok(plain_search(conn, query, filters, limit)?),
     }
 }
 
-/// Searches for the words of a plain query, in three tiers:
+/// Searches for the words of a plain query, in tiers:
 ///
-/// 1. symbols whose whole name is the query, ignoring case and separators;
-/// 2. symbols containing every term as a whole token, best BM25 first;
-/// 3. if those leave room under `limit`, symbols containing every term as a
-///    token prefix, best BM25 first.
+/// 1. the symbol whose `library:name` id is the whole query, ignoring case;
+/// 2. symbols whose whole name is the query (see [`NameQuery`]);
+/// 3. symbols containing every term as a whole token, best BM25 first;
+/// 4. if those leave room under `limit`, symbols containing every term, with
+///    longer terms matching as prefixes (see [`match_all`]), best BM25 first;
+/// 5. if there is still nothing, the symbols whose name stands for the full
+///    part number in the query (see [`PartNumber`]).
 ///
-/// A query with no terms in it (`_`, `--`) matches nothing.
+/// A query the index tokenizer finds no term in (`_`, `Ⓐ`) matches nothing.
 fn plain_search(
     conn: &Connection,
     query: &str,
     filters: &Filters<'_>,
     limit: u32,
 ) -> rusqlite::Result<Vec<SymbolRef>> {
-    let terms = split_terms(query);
+    let terms = tokenize(query)?;
     if terms.is_empty() {
         return Ok(Vec::new());
     }
     let limit_rows = limit as usize;
 
-    let name = NameQuery::new(&terms);
-    let mut rows = select(
-        conn,
-        Rows::Plain(&name.candidates),
-        filters,
-        NO_LIMIT,
-        |n| name.keys.contains(&name_key(n)),
-    )?;
-    // `+3.3V` and `-3.3V` share a key: the one spelled as typed goes first.
-    let typed = query.trim().to_lowercase();
-    rows.sort_by_cached_key(|row| row.name.to_lowercase() != typed);
+    let mut rows = find_by_id(conn, query, filters)?;
+    let mut seen: HashSet<(String, String)> = rows.iter().map(row_key).collect();
+    if let Some(name) = NameQuery::new(&terms) {
+        let mut tier = select(
+            conn,
+            Rows::Plain(&name.candidates),
+            filters,
+            NO_LIMIT,
+            |_, n| name.keys.contains(&name_key(n)),
+        )?;
+        // `+3.3V` and `-3.3V` share a key: the one spelled as typed goes first.
+        let typed = query.trim().to_lowercase();
+        tier.sort_by_cached_key(|row| row.name.to_lowercase() != typed);
+        rows.extend(tier.into_iter().filter(|row| seen.insert(row_key(row))));
+    }
     let named = rows.len();
 
-    let mut seen: HashSet<(String, String)> = rows.iter().map(row_key).collect();
     for prefix in [false, true] {
-        // One-character terms stay exact in the prefix tier (see `match_all`),
-        // so without a longer term it would only repeat the token tier.
+        // Without a term to expand, the prefix tier would repeat the token tier.
         let repeats = prefix && !terms.iter().any(|term| takes_prefix(term));
         if repeats || rows.len() >= limit_rows {
             break;
         }
         let expr = match_all(&terms, prefix);
-        let tier = select(conn, Rows::Plain(&expr), filters, limit.into(), |_| true)?;
+        let tier = select(conn, Rows::Plain(&expr), filters, limit.into(), |_, _| true)?;
         rows.extend(tier.into_iter().filter(|row| seen.insert(row_key(row))));
+    }
+    if rows.is_empty() {
+        rows = find_by_part_number(conn, query, filters)?;
     }
     rows.truncate(limit_rows);
     order_scores(&mut rows, named);
+    Ok(rows)
+}
+
+/// The symbol a `library:name` query names, if it exists. Only case may differ.
+fn find_by_id(
+    conn: &Connection,
+    query: &str,
+    filters: &Filters<'_>,
+) -> rusqlite::Result<Vec<SymbolRef>> {
+    let Some((lib, name)) = query.trim().split_once(':') else {
+        return Ok(Vec::new());
+    };
+    let Some(candidates) = NameQuery::new(&tokenize(name)?) else {
+        return Ok(Vec::new());
+    };
+    let (lib, name) = (lib.to_lowercase(), name.to_lowercase());
+    select(
+        conn,
+        Rows::Plain(&candidates.candidates),
+        filters,
+        NO_LIMIT,
+        |l, n| l.to_lowercase() == lib && n.to_lowercase() == name,
+    )
+}
+
+/// The symbols whose name stands for the longest part number in `query`,
+/// those with the fewest wildcards first.
+fn find_by_part_number(
+    conn: &Connection,
+    query: &str,
+    filters: &Filters<'_>,
+) -> rusqlite::Result<Vec<SymbolRef>> {
+    let Some(part) = PartNumber::longest_in(query) else {
+        return Ok(Vec::new());
+    };
+    let mut rows = select(
+        conn,
+        Rows::Plain(&part.candidates()),
+        filters,
+        NO_LIMIT,
+        |_, name| part.wildcards_in(name).is_some(),
+    )?;
+    rows.sort_by_cached_key(|row| part.wildcards_in(&row.name));
     Ok(rows)
 }
 
@@ -146,30 +198,64 @@ fn order_scores(rows: &mut [SymbolRef], named: usize) {
     }
 }
 
-/// Splits text where the index's `unicode61` tokenizer does: at everything
-/// that is not a letter, a number or a mark on one of those.
-fn split_terms(query: &str) -> Vec<&str> {
-    query
-        .split(|c: char| !c.is_alphanumeric() && !is_combining_mark(c))
-        .filter(|term| term.contains(char::is_alphanumeric))
-        .collect()
+/// The tokenizer `schema.sql` gives `symbol_fts`.
+const TOKENIZER: &str = "unicode61 remove_diacritics 2";
+
+/// The terms the index's tokenizer finds in `text`, in order and folded as the
+/// index stores them: `Cö-1` is `co`, `1`. FTS5 does the work, because its
+/// Unicode tables are its own: unlike Rust's, they have no letter in `Ⓐ` or in
+/// a lone combining mark.
+///
+/// FTS5 also takes a character it does not know, such as a new emoji, for a
+/// letter. No one searches for those, so they separate terms here.
+fn tokenize(text: &str) -> rusqlite::Result<Vec<String>> {
+    let text = text.replace(|c: char| !c.is_alphanumeric() && !is_combining_mark(c), " ");
+    thread_local! {
+        static SCRATCH: OnceCell<Connection> = const { OnceCell::new() };
+    }
+    SCRATCH.with(|cell| {
+        let conn = match cell.get() {
+            Some(conn) => conn,
+            None => {
+                let conn = Connection::open_in_memory()?;
+                conn.execute_batch(&format!(
+                    "CREATE VIRTUAL TABLE doc USING fts5(text, content='', tokenize='{TOKENIZER}');
+                     CREATE VIRTUAL TABLE term USING fts5vocab(doc, instance);"
+                ))?;
+                cell.get_or_init(|| conn)
+            }
+        };
+        // Rolled back when dropped, which empties the table for the next text.
+        let _scratch = conn.unchecked_transaction()?;
+        conn.prepare_cached("INSERT INTO doc(text) VALUES(?)")?
+            .execute([&text])?;
+        let mut stmt = conn.prepare_cached("SELECT term FROM term ORDER BY offset")?;
+        let terms = stmt.query_map([], |row| row.get(0))?.collect();
+        terms
+    })
 }
+
+/// The most terms of one query that match as prefixes. FTS5 reads every row
+/// under a prefix, so each one adds to the cost of a query.
+const MAX_PREFIX_TERMS: usize = 8;
 
 /// An FTS5 expression matching rows that contain every term, in any column
 /// and order. A row/column count matches its zero-padded form too: KiCad pads
 /// connector names (`Conn_01x02`) but not displays (`HD44780_16x2`), and
 /// people type either.
 ///
-/// With `prefix`, a term also matches tokens that start with it. A single
-/// character starts too many tokens to say anything, so it stays exact.
-fn match_all(terms: &[&str], prefix: bool) -> String {
+/// With `prefix`, the first [`MAX_PREFIX_TERMS`] terms that [`takes_prefix`]
+/// allows also match tokens that start with them. The others stay exact.
+fn match_all(terms: &[String], prefix: bool) -> String {
     let mut seen = HashSet::new();
+    let mut prefixes_left = if prefix { MAX_PREFIX_TERMS } else { 0 };
     let (mut words, mut groups) = (Vec::new(), Vec::new());
     for term in terms {
-        if !seen.insert(term.to_lowercase()) {
+        if !seen.insert(term) {
             continue;
         }
-        let star = if prefix && takes_prefix(term) {
+        let star = if prefixes_left > 0 && takes_prefix(term) {
+            prefixes_left -= 1;
             "*"
         } else {
             ""
@@ -185,25 +271,33 @@ fn match_all(terms: &[&str], prefix: bool) -> String {
             _ => words.push(format!("{}{star}", quote(term))),
         }
     }
-    // Juxtaposed strings rather than `AND`: FTS5 then ignores a string its
-    // tokenizer finds no token in. Its grammar needs `AND` next to a group.
+    // FTS5's grammar needs `AND` next to a group.
     if !words.is_empty() {
         groups.insert(0, words.join(" "));
     }
     groups.join(" AND ")
 }
 
+/// Shorter terms start too many tokens to say anything.
 fn takes_prefix(term: &str) -> bool {
-    term.chars().nth(1).is_some()
+    term.chars().count() >= 3
 }
 
-/// An FTS5 string, which FTS5 tokenizes but never parses. Terms cannot
-/// contain a quote: [`split_terms`] splits on it.
+/// An FTS5 string, which FTS5 tokenizes but never parses. `text` must not
+/// contain a quote. No term does, and a query with one is FTS5 syntax.
 fn quote(text: &str) -> String {
     format!("\"{text}\"")
 }
 
+/// The most terms a name can have: the longest names in the catalog are about
+/// 50 characters.
+const MAX_NAME_TERMS: usize = 16;
+
 /// Finds symbols by whole name through the FTS index, which avoids a scan.
+///
+/// Separators in the query are ignored, so `LM-358` finds `LM358`. The reverse
+/// does not hold: when the name has a separator the query lacks, as in `LM380N8`
+/// for `LM380N-8`, the index holds two tokens and neither is the typed term.
 struct NameQuery {
     /// FTS5 expression for names that begin with the query.
     candidates: String,
@@ -212,10 +306,14 @@ struct NameQuery {
 }
 
 impl NameQuery {
-    fn new(terms: &[&str]) -> Self {
+    /// `None` when no name can have these terms.
+    fn new(terms: &[String]) -> Option<Self> {
+        if terms.is_empty() || terms.len() > MAX_NAME_TERMS {
+            return None;
+        }
         let padded: Vec<String> = terms
             .iter()
-            .map(|term| padded_row_col(term).unwrap_or_else(|| term.to_string()))
+            .map(|term| padded_row_col(term).unwrap_or_else(|| term.clone()))
             .collect();
         // As typed, zero-padded, and as one word (`LM-358` for `LM358`).
         let mut spellings = vec![terms.join(" "), padded.join(" "), terms.concat()];
@@ -224,16 +322,138 @@ impl NameQuery {
             .iter()
             .map(|name| format!("^{}", quote(name)))
             .collect();
-        Self {
+        Some(Self {
             candidates: format!("name : ({})", starts.join(" OR ")),
             keys: [name_key(&terms.concat()), name_key(&padded.concat())],
-        }
+        })
     }
 }
 
-/// A name without case or separators.
+/// A name without case, accents or separators.
 fn name_key(name: &str) -> String {
-    split_terms(name).concat().to_lowercase()
+    name.nfkd()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// A full part number typed for a symbol whose name covers several parts.
+/// KiCad writes a lowercase `x` in such a name for "any character":
+/// `STM32F103C8Tx` stands for `STM32F103C8T6`.
+struct PartNumber<'a> {
+    /// The number as typed and, if it ends in one, without its packing suffix.
+    spellings: Vec<&'a str>,
+}
+
+/// Endings that say how a part is packed or plated, not which part it is.
+/// Anything else after a separator can name another part (`-3.3`), so it is
+/// never dropped.
+const PACKING_SUFFIXES: [&str; 14] = [
+    "-TR", "/TR", "-REEL", "-REEL7", "-RL", "-RL7", "-R7", "-TRL", "/NOPB", "#PBF", "#TRPBF",
+    "-TUBE", "-TRAY", "+T",
+];
+
+impl<'a> PartNumber<'a> {
+    /// The fewest characters in a typed part number.
+    const MIN_CHARS: usize = 6;
+    /// Longer than any name in the catalog.
+    const MAX_CHARS: usize = 64;
+    /// The fewest characters that must match before a wildcard.
+    const MIN_LITERAL: usize = 5;
+
+    /// The longest word of `query` that looks like a part number: letters and
+    /// digits, maybe with separators between them.
+    fn longest_in(query: &'a str) -> Option<Self> {
+        let word = query
+            .split(|c: char| c.is_whitespace() || c.is_control())
+            .map(|word| word.rsplit(':').next().unwrap_or(word))
+            .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+            .filter(|word| {
+                (Self::MIN_CHARS..=Self::MAX_CHARS).contains(&word.chars().count())
+                    && word.contains(char::is_alphabetic)
+                    && word.contains(char::is_numeric)
+            })
+            .rev()
+            .max_by_key(|word| word.chars().count())?;
+        let unpacked = PACKING_SUFFIXES.iter().find_map(|suffix| {
+            let (part, end) = word.split_at_checked(word.len().checked_sub(suffix.len())?)?;
+            end.eq_ignore_ascii_case(suffix).then_some(part)
+        });
+        Some(Self {
+            spellings: std::iter::once(word).chain(unpacked).collect(),
+        })
+    }
+
+    /// An FTS5 expression for the names [`wildcards_in`](Self::wildcards_in)
+    /// can accept: the number itself, and every start of it followed by an `x`.
+    /// Spelling out the `x` keeps the rest of a large family from being read.
+    fn candidates(&self) -> String {
+        let mut starts = Vec::new();
+        for part in &self.spellings {
+            starts.push(format!("^{}", quote(part)));
+            for (end, _) in part.char_indices().skip(Self::MIN_LITERAL) {
+                starts.push(format!("^{}*", quote(&format!("{}x", &part[..end]))));
+            }
+        }
+        format!("name : ({})", starts.join(" OR "))
+    }
+
+    /// How many wildcards make `name` stand for this part number, or `None` if
+    /// it does not. Every other character has to be the same, ignoring case:
+    /// a wrong part in a schematic is worse than no result.
+    fn wildcards_in(&self, name: &str) -> Option<usize> {
+        let name: Vec<char> = name.chars().collect();
+        self.spellings
+            .iter()
+            .find_map(|part| Self::wildcards_between(part, &name))
+    }
+
+    fn wildcards_between(part: &str, name: &[char]) -> Option<usize> {
+        if part.chars().count() != name.len() {
+            return None;
+        }
+        let mut wildcards = 0;
+        for (i, typed) in part.chars().enumerate() {
+            if typed.to_lowercase().eq(name[i].to_lowercase()) {
+                continue;
+            }
+            if i < Self::MIN_LITERAL || !typed.is_alphanumeric() || !is_wildcard(name, i) {
+                return None;
+            }
+            // A digit after a digit makes a longer number, so another part:
+            // `LM5555N` is not an `LM555xN`.
+            if typed.is_numeric() && name[i - 1].is_numeric() {
+                return None;
+            }
+            wildcards += 1;
+        }
+        Some(wildcards)
+    }
+}
+
+/// Whether the character at `i` is an `x` for "any character". It is a letter
+/// next to another lowercase letter (`ATxmega`, `Coaxial`), and part of a count
+/// between a digit or underscore and a digit (`Conn_01x02`, `SW_DIP_x08`).
+fn is_wildcard(name: &[char], i: usize) -> bool {
+    if name[i] != 'x' {
+        return false;
+    }
+    let run_start = name[..i]
+        .iter()
+        .rposition(|&c| c != 'x')
+        .map_or(0, |p| p + 1);
+    let run_end = i + name[i..].iter().take_while(|&&c| c == 'x').count();
+    let before = run_start.checked_sub(1).map(|p| name[p]);
+    let after = name.get(run_end).copied();
+
+    let in_word = [before, after]
+        .into_iter()
+        .flatten()
+        .any(char::is_lowercase);
+    let in_count = run_end - run_start == 1
+        && before.is_some_and(|c| c.is_ascii_digit() || c == '_')
+        && after.is_some_and(|c| c.is_ascii_digit());
+    !in_word && !in_count
 }
 
 /// Classifies an error from executing a `MATCH` statement: a query-syntax
@@ -283,29 +503,71 @@ fn is_query_syntax_error(e: &rusqlite::Error) -> bool {
 /// The columns of `symbol_fts`, the only names FTS5 accepts in a column filter.
 const FTS_COLUMNS: [&str; 4] = ["name", "description", "keywords", "fp_filters"];
 
-/// True when `query` is written in FTS5 syntax: it has a quote, a parenthesis,
-/// a `*`, a column filter, or `AND`/`OR`/`NOT`/`NEAR` as a word of its own
-/// (FTS5 operators are upper case). `AND-gate` and `NOT_gate` are plain text.
-fn has_fts5_syntax(query: &str) -> bool {
-    query.contains(['"', '(', ')', '*'])
-        || has_column_filter(query)
-        || query
-            .split(is_fts5_space)
-            .any(|word| matches!(word, "AND" | "OR" | "NOT" | "NEAR"))
+/// The FTS5 expression for a query written in FTS5 syntax, or `None` for plain
+/// text.
+fn fts5_query(query: &str) -> Option<String> {
+    if has_fts5_syntax(query) {
+        return Some(query.to_string());
+    }
+    let mut words = query.split(is_fts5_space);
+    words
+        .any(|word| word.starts_with('^'))
+        .then(|| initial_token_query(query))
 }
 
-/// A colon is a column filter only after a column of the index or a `{...}`
-/// column list. Otherwise it is punctuation, as in a `1:4` ratio or a
+/// True when `query` is written in FTS5 syntax: it has a quote, a parenthesis,
+/// a brace, a `*`, a column filter, or `AND`/`OR`/`NOT`/`NEAR` as a word of its
+/// own (FTS5 operators are upper case). `AND-gate` and `NOT_gate` are plain
+/// text.
+fn has_fts5_syntax(query: &str) -> bool {
+    query.contains(['"', '(', ')', '{', '*'])
+        || has_column_filter(query)
+        || query.split(is_fts5_space).any(is_operator)
+}
+
+fn is_operator(word: &str) -> bool {
+    matches!(word, "AND" | "OR" | "NOT" | "NEAR")
+}
+
+/// A query whose only FTS5 syntax is `^` in front of a word, which matches at
+/// the start of a column. Underscores separate its terms and row/column counts
+/// match both forms, as in plain text, but its other punctuation is FTS5's.
+fn initial_token_query(query: &str) -> String {
+    let words = || {
+        query
+            .split(|c: char| c == '_' || c.is_whitespace())
+            .filter(|word| !word.is_empty())
+    };
+    if words().any(is_operator) {
+        return query.to_string(); // `AND_gate`, which is not an operator yet
+    }
+    words()
+        .map(|word| match padded_row_col(word) {
+            Some(padded) if padded != word => format!("({word} OR {padded})"),
+            _ => word.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
+/// True for a column filter: a colon after a column of the index, or a word
+/// that excludes one (`-name`), which FTS5 rejects unless a colon follows. A
+/// `{...}` column list is caught by its brace.
+///
+/// Any other colon or hyphen is punctuation, as in a `1:4` ratio or a
 /// `Device:R` symbol id, which FTS5 would reject as an unknown column.
 fn has_column_filter(query: &str) -> bool {
-    query.match_indices(':').any(|(colon, _)| {
+    let is_column = |word: &str| FTS_COLUMNS.iter().any(|c| c.eq_ignore_ascii_case(word));
+    let ends_bareword = |c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && c != '_';
+    let after_column = query.match_indices(':').any(|(colon, _)| {
         let before = query[..colon].trim_end_matches(is_fts5_space);
-        let word = before
-            .rsplit(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && c != '_')
-            .next()
-            .unwrap_or_default();
-        before.ends_with('}') || FTS_COLUMNS.iter().any(|c| c.eq_ignore_ascii_case(word))
-    })
+        is_column(before.rsplit(ends_bareword).next().unwrap_or_default())
+    });
+    let excludes_column = query
+        .split(is_fts5_space)
+        .filter_map(|word| word.strip_prefix('-'))
+        .any(|word| is_column(word.split(ends_bareword).next().unwrap_or_default()));
+    after_column || excludes_column
 }
 
 fn is_fts5_space(c: char) -> bool {
@@ -356,7 +618,9 @@ fn match_row_col(chars: &[char]) -> Option<(String, usize)> {
 
 #[cfg(test)]
 mod plain_query_tests {
-    use super::{has_fts5_syntax, match_all, padded_row_col, split_terms};
+    use super::{
+        fts5_query, is_wildcard, match_all, padded_row_col, tokenize, MAX_PREFIX_TERMS, TOKENIZER,
+    };
 
     // --- padded_row_col: the row/col pattern matcher ---
 
@@ -408,8 +672,11 @@ mod plain_query_tests {
             "foo\tNOT\nbar",
             "AND gate",
             "NEAR thing",
+            "{name} resistor",
+            "-name resistor",
+            "resistor -Name",
         ] {
-            assert!(has_fts5_syntax(q), "{q:?} is FTS5 syntax");
+            assert_eq!(fts5_query(q).as_deref(), Some(q));
         }
     }
 
@@ -429,42 +696,106 @@ mod plain_query_tests {
             "AND-gate",
             "nand or nor",
             "コネクタ",
+            "low-name",
+            "-name_tag",
+            "-40C",
+            "10^6",
         ] {
-            assert!(!has_fts5_syntax(q), "{q:?} is plain text");
+            assert_eq!(fts5_query(q), None, "{q:?} is plain text");
+        }
+    }
+
+    /// `^` queries keep the rewriting they had before plain text was split at
+    /// punctuation: an underscore separates terms, a count matches both forms.
+    #[test]
+    fn initial_token_queries_split_only_at_underscores() {
+        for (query, expr) in [
+            ("^NE555P", "^NE555P"),
+            ("^conn_1x02", "^conn AND (1x02 OR 01x02)"),
+            ("timer ^USB-C", "timer AND ^USB-C"),
+            ("^AND_gate", "^AND AND gate"),
+            ("^quad AND_gate", "^quad AND_gate"),
+        ] {
+            assert_eq!(fts5_query(query).as_deref(), Some(expr));
         }
     }
 
     // --- plain queries: terms and the FTS5 expression built from them ---
 
+    fn terms(query: &str) -> Vec<String> {
+        tokenize(query).unwrap()
+    }
+
     #[test]
-    fn splits_where_the_index_tokenizer_does() {
-        assert_eq!(split_terms("USB-C"), ["USB", "C"]);
+    fn terms_are_the_index_tokenizers() {
+        assert!(crate::SCHEMA_SQL.contains(&format!("tokenize='{TOKENIZER}'")));
+        assert_eq!(terms("USB-C"), ["usb", "c"]);
         assert_eq!(
-            split_terms("Pin_Header 3.3V,1/4W"),
-            ["Pin", "Header", "3", "3V", "1", "4W"]
+            terms("Pin_Header 3.3V,1/4W"),
+            ["pin", "header", "3", "3v", "1", "4w"]
         );
         assert_eq!(
-            split_terms("re\u{301}sistance 10µF"),
-            ["re\u{301}sistance", "10µF"]
+            terms("Re\u{301}sistance 10µF Ⓐ"),
+            ["resistance", "10\u{3bc}f"]
         );
-        assert!(split_terms(" _-./\u{301}\0").is_empty());
+        assert!(terms(" _-./\u{301}\0Ⓐ\u{378}").is_empty());
     }
 
     #[test]
     fn row_col_terms_match_both_forms() {
         assert_eq!(
-            match_all(&["header", "2x5", "jumper", "Header"], false),
+            match_all(&terms("header 2x5 jumper Header"), false),
             r#""header" "jumper" AND ("2x5" OR "02x05")"#
         );
-        assert_eq!(match_all(&["01x02"], false), r#""01x02""#);
+        assert_eq!(match_all(&terms("01x02"), false), r#""01x02""#);
     }
 
     #[test]
-    fn prefixes_every_term_but_single_characters() {
+    fn prefixes_only_terms_of_three_characters_or_more() {
         assert_eq!(
-            match_all(&["USB", "C", "1x4"], true),
-            r#""USB"* "C" AND ("1x4"* OR "01x04"*)"#
+            match_all(&terms("USB C co 1x4"), true),
+            r#""usb"* "c" "co" AND ("1x4"* OR "01x04"*)"#
         );
+    }
+
+    /// The cost of a query grows with its prefixes, so spellings the tokenizer
+    /// folds together count once, and there is a limit however long it is.
+    #[test]
+    fn long_queries_expand_few_prefixes() {
+        assert_eq!(match_all(&terms("con cön CÔN cõn"), true), r#""con"*"#);
+        assert_eq!(match_all(&terms("co cö Cô cõ"), true), r#""co""#);
+        let many = ('a'..='z').map(|c| format!("ab{c}")).collect::<Vec<_>>();
+        let expr = match_all(&terms(&many.join(" ")), true);
+        assert_eq!(expr.matches('*').count(), MAX_PREFIX_TERMS);
+        assert_eq!(expr.matches("\"ab").count(), 26, "{expr}");
+    }
+
+    #[test]
+    fn a_wildcard_is_not_a_letter_or_a_count() {
+        let wildcards = |name: &str| -> String {
+            let chars: Vec<char> = name.chars().collect();
+            (0..chars.len())
+                .map(|i| {
+                    if is_wildcard(&chars, i) {
+                        '?'
+                    } else {
+                        chars[i]
+                    }
+                })
+                .collect()
+        };
+        for (name, expected) in [
+            ("STM32F103C8Tx", "STM32F103C8T?"),
+            ("MAX38908xTD", "MAX38908?TD"),
+            ("PIC16F19195-x5LX", "PIC16F19195-?5LX"),
+            ("AT89x51xxA", "AT89x51??A"),
+            ("Conn_01x02", "Conn_01x02"),
+            ("SW_DIP_x08", "SW_DIP_x08"),
+            ("ATxmega128A1-A", "ATxmega128A1-A"),
+            ("Conn_Coaxial", "Conn_Coaxial"),
+        ] {
+            assert_eq!(wildcards(name), expected);
+        }
     }
 }
 
@@ -587,13 +918,13 @@ enum Rows<'a> {
 /// SQLite reads a negative `LIMIT` as no limit.
 const NO_LIMIT: i64 = -1;
 
-/// Reads up to `limit` rows, keeping those whose name passes `keep`.
+/// Reads up to `limit` rows, keeping those whose library and name pass `keep`.
 fn select(
     conn: &Connection,
     rows: Rows<'_>,
     filters: &Filters<'_>,
     limit: i64,
-    keep: impl Fn(&str) -> bool,
+    keep: impl Fn(&str, &str) -> bool,
 ) -> rusqlite::Result<Vec<SymbolRef>> {
     let (score, from, order, expr) = match rows {
         Rows::All => (
@@ -652,7 +983,7 @@ fn select(
     let mut found = stmt.query(rusqlite::params_from_iter(params))?;
     let mut refs = Vec::new();
     while let Some(row) = found.next()? {
-        if keep(&row.get::<_, String>(1)?) {
+        if keep(row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?) {
             refs.push(row_to_ref(row)?);
         }
     }
