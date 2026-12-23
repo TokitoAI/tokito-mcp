@@ -51,6 +51,7 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
     asset!("tokito-mark.svg", SVG),
     asset!("og.png", PNG),
     asset!("site.css", CSS),
+    asset!("sources.js", JS),
     asset!("symbol.js", JS),
     asset!("app.js", JS),
 ];

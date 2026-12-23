@@ -4,6 +4,8 @@
 const SVG_NS = "http://www.w3.org/2000/svg";
 const DEFAULT_STROKE = 18;
 const NAME_SIZE = 130;
+// How far below its middle a line of text has its baseline.
+const TEXT_MIDDLE = 0.35 * NAME_SIZE;
 const NUMBER_SIZE = 105;
 const NAME_GAP = 51;
 // The largest shape at the end of a pin that counts as its contact and not as the body.
@@ -37,6 +39,10 @@ export const unitsOf = (body) => {
 
 export const pinsOf = (body, unit) => body.pins.filter(inUnit(unit));
 
+// The pins of the part itself: one drawing of each unit, and a pin that units share counts once.
+export const countPins = (body) =>
+  new Set(unitsOf(body).flatMap((unit) => pinsOf(body, unit)).map((pin) => pin.number)).size;
+
 export const pinKind = (electrical) => {
   if (electrical.startsWith("power")) return "power";
   if (["output", "open_collector", "open_emitter", "tri_state"].includes(electrical)) return "output";
@@ -44,12 +50,77 @@ export const pinKind = (electrical) => {
   return "passive";
 };
 
-// KiCad writes an active-low name as ~{NAME}.
-export const splitOverbars = (name) =>
-  name.split(/(~\{[^}]*\})/).filter(Boolean).map((part) => {
-    const over = /^~\{(.*)\}$/.exec(part);
-    return over ? { text: over[1], over: true } : { text: part, over: false };
-  });
+const MARKS = { "~": "over", _: "sub", "^": "super" };
+
+const closingBrace = (text, open) => {
+  let depth = 0;
+  for (let i = open; i < text.length; i += 1) {
+    if (text[i] === "{") depth += 1;
+    if (text[i] === "}") depth -= 1;
+    if (depth === 0) return i;
+  }
+  return -1;
+};
+
+// KiCad markup: ~{OVERBAR}, _{subscript} and ^{superscript}, which can contain each other. Returns
+// strings and { mark, parts } nodes. A mark without its closing brace is ordinary text.
+export const parseMarkup = (text) => {
+  const parts = [];
+  let plain = "";
+  for (let i = 0; i < text.length; i += 1) {
+    const mark = text[i + 1] === "{" ? MARKS[text[i]] : undefined;
+    const end = mark ? closingBrace(text, i + 1) : -1;
+    if (end === -1) {
+      plain += text[i];
+      continue;
+    }
+    if (plain) parts.push(plain);
+    plain = "";
+    parts.push({ mark, parts: parseMarkup(text.slice(i + 2, end)) });
+    i = end;
+  }
+  if (plain) parts.push(plain);
+  return parts;
+};
+
+// Fills an SVG text node. Subscripts and superscripts are smaller and shifted, and because `dy` moves
+// all the text after it, each run is shifted from where the one before it stood.
+const SCRIPT_SCALE = 0.7;
+const SHIFTS = { sub: 0.25, super: -0.4 };
+const BAR_HEIGHT = 0.86;
+const writeMarkup = (node, content, fontSize) => {
+  let baseline = 0;
+  const write = (parent, parts, size, shift) => {
+    for (const part of parts) {
+      if (typeof part === "string") {
+        parent.append(el("tspan", shift === baseline ? {} : { dy: shift - baseline }, part));
+        baseline = shift;
+      } else if (part.mark === "over") {
+        const over = el("tspan", { class: "over", "data-bar": TEXT_MIDDLE + shift - BAR_HEIGHT * size });
+        parent.append(over);
+        write(over, part.parts, size, shift);
+      } else {
+        const script = el("tspan", { "font-size": size * SCRIPT_SCALE });
+        parent.append(script);
+        write(script, part.parts, size * SCRIPT_SCALE, shift + SHIFTS[part.mark] * size);
+      }
+    }
+  };
+  write(node, parseMarkup(content), fontSize, 0);
+  return node;
+};
+
+// Draws one unbroken bar over each ~{...}. An SVG overline would step down at a subscript. The bars
+// are measured, so they are drawn again when the font arrives.
+const drawBars = (drawing) => {
+  for (const bar of drawing.querySelectorAll(".overbar-line")) bar.remove();
+  for (const over of drawing.querySelectorAll(".over")) {
+    const length = over.getNumberOfChars();
+    if (!length) continue;
+    const [from, to] = [over.getStartPositionOfChar(0).x, over.getEndPositionOfChar(length - 1).x];
+    over.closest("g").append(el("path", { class: "overbar-line", d: `M${from} ${over.dataset.bar}H${to}` }));
+  }
+};
 
 const at = (point) => `${point.x} ${-point.y}`;
 const pathOf = (points) => points.map((p, i) => `${i ? "L" : "M"}${at(p)}`).join("");
@@ -81,7 +152,10 @@ const drawGraphic = ({ kind, stroke, fill }) => {
   if (type === "Text") {
     // Text angles are stored in tenths of a degree.
     const transform = `translate(${at(shape.at)}) rotate(${-shape.rotation / 10})`;
-    return el("text", { class: "body-text", "font-size": NAME_SIZE, "text-anchor": "middle", dy: ".35em", transform }, shape.content);
+    const text = el("text", { class: "body-text", "font-size": NAME_SIZE, "text-anchor": "middle", y: TEXT_MIDDLE });
+    const group = el("g", { transform });
+    group.append(writeMarkup(text, shape.content, NAME_SIZE));
+    return group;
   }
   const attributes = { class: `body fill-${fill}`, "stroke-width": stroke.width > 0 ? stroke.width : DEFAULT_STROKE };
   if (DASHES[stroke.kind]) attributes["stroke-dasharray"] = DASHES[stroke.kind];
@@ -187,12 +261,9 @@ const drawPin = (pins, { showNames, showNumbers, gap }) => {
   if (showNames && pin.name && pin.name !== `Pin_${pin.number}`) {
     const name = el("text", {
       class: "pin-name", "font-size": NAME_SIZE, "text-anchor": forward ? "start" : "end",
-      x: along(pin.length + gap), y: 0, dy: ".35em",
+      x: along(pin.length + gap), y: TEXT_MIDDLE,
     });
-    for (const part of splitOverbars(pin.name)) {
-      name.append(el("tspan", part.over ? { "text-decoration": "overline" } : {}, part.text));
-    }
-    text.append(name);
+    text.append(writeMarkup(name, pin.name, NAME_SIZE));
   }
   group.append(text);
   return group;
@@ -234,6 +305,7 @@ export const drawSymbol = (svg, body, unit) => {
     const frame = svg.parentElement;
     const { clientWidth, clientHeight } = frame;
     if (!clientWidth || !clientHeight) return false;
+    drawBars(drawing);
     const box = drawing.getBBox();
     let width = Math.max(box.width + 2 * PADDING, MIN_VIEW.width);
     let height = Math.max(box.height + 2 * PADDING, MIN_VIEW.height);

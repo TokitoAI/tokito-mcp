@@ -1,4 +1,5 @@
-import { drawSymbol, pinKind, pinsOf, splitOverbars, unitsOf } from "/assets/symbol.js";
+import { readSource, readSources } from "/assets/sources.js";
+import { countPins, drawSymbol, parseMarkup, pinKind, pinsOf, unitsOf } from "/assets/symbol.js";
 
 const RESULT_LIMIT = 12;
 const DEBOUNCE_MS = 250;
@@ -15,9 +16,10 @@ const number = new Intl.NumberFormat("en");
 const plural = (count, one, many = `${one}s`) => `${number.format(count)} ${count === 1 ? one : many}`;
 
 // A link only for http(s) addresses, because the catalog's text decides where it goes.
+// Datasheets are often written as "www.example.com/part.pdf".
 const externalLink = (address, text) => {
   let url;
-  try { url = new URL(address); } catch { return null; }
+  try { url = new URL(address.trim().replace(/^www\./i, "https://$&")); } catch { return null; }
   if (url.protocol !== "https:" && url.protocol !== "http:") return null;
   const link = make("a", "", text);
   link.href = url.href;
@@ -34,7 +36,7 @@ const explain = async (response) => {
   try { code = (await response.json()).error.code; } catch { /* not the API's own error body */ }
   if (code === "generated_unavailable") return "Tokito's generated symbols are unavailable right now. Try again in a minute.";
   if (code === "not_found") return "The catalog has no such symbol.";
-  if (code === "bad_request") return "The server could not read that search. Try a part number or plain words.";
+  if (code === "bad_request") return "The server could not read that search. Try it without punctuation.";
   return `The server answered with an error (${response.status}). Try again in a minute.`;
 };
 
@@ -103,24 +105,29 @@ const pinList = $("pin-list");
 let fit = null;
 let fullSize = false;
 
+// Runs again when the units or the size button change the height that is left for the drawing.
 const refit = () => {
   if (!fit) return;
   const tooSmall = fit(fullSize);
   sizeButton.hidden = !tooSmall;
   sizeButton.textContent = fullSize ? "Fit to view" : "Show full size";
 };
-new ResizeObserver(refit).observe(stage);
+new ResizeObserver(() => requestAnimationFrame(refit)).observe(stage);
+document.fonts.addEventListener("loadingdone", refit);
 sizeButton.addEventListener("click", () => {
   fullSize = !fullSize;
   refit();
   stage.scrollTo((stage.scrollWidth - stage.clientWidth) / 2, 0);
 });
 
+// Removing a focused "Try again" button would drop the focus, so it moves to what takes its place.
 const note = (text, retry) => {
+  const hadFocus = stageNote.contains(document.activeElement);
   stageNote.replaceChildren();
   stageNote.hidden = !text;
   if (text) stageNote.append(make("p", "", text));
   if (retry) stageNote.append(retryButton(retry));
+  if (hadFocus) (stageNote.querySelector("button") ?? stage).focus({ preventScroll: true });
 };
 
 const retryButton = (action) => {
@@ -146,12 +153,19 @@ const highlight = (row, on) => {
   }
 };
 
+const MARK_ELEMENTS = { over: "span", sub: "sub", super: "sup" };
+const markupNodes = (parts) => parts.map((part) => {
+  if (typeof part === "string") return part;
+  const node = make(MARK_ELEMENTS[part.mark], part.mark === "over" ? "overbar" : "");
+  node.append(...markupNodes(part.parts));
+  return node;
+});
+
 const pinRow = (pin) => {
   const row = make("tr", `pin-${pinKind(pin.electrical)}`);
   row.dataset.number = pin.number;
   const name = make("td", "pin-label");
-  for (const part of splitOverbars(pin.name)) name.append(make("span", part.over ? "overbar" : "", part.text));
-  if (!pin.name) name.textContent = "unnamed";
+  name.append(...(pin.name ? markupNodes(parseMarkup(pin.name)) : ["unnamed"]));
   row.append(make("th", "", pin.number), name, make("td", "pin-type", pin.electrical.replaceAll("_", " ")));
   row.firstChild.scope = "row";
   row.addEventListener("pointerenter", () => highlight(row, true));
@@ -171,22 +185,33 @@ const showUnit = (symbol, unit, units) => {
   drawing.setAttribute("aria-label", `Schematic symbol for ${label}, ${plural(pins.length, "pin")}. The pins are listed next to it.`);
   $("pins-title").textContent = units.length > 1 ? `Pins in unit ${unitName(unit)}` : "Pins";
   pinList.replaceChildren(...pins.map(pinRow));
-  for (const button of unitBar.children) button.setAttribute("aria-pressed", String(Number(button.dataset.unit) === unit));
+  for (const button of unitBar.querySelectorAll("button")) button.setAttribute("aria-pressed", String(Number(button.dataset.unit) === unit));
 };
 
-const showSymbol = (symbol) => {
+const licenseNodes = (license) =>
+  license.flatMap(({ text, href }, i) => [i ? " with " : "", (href && externalLink(href, text)) || text]);
+
+const showSymbol = (symbol, item) => {
   $("symbol-name").textContent = symbol.name;
   $("symbol-about").textContent = symbol.description || "No description in the catalog.";
   const facts = $("symbol-facts");
-  facts.replaceChildren(make("span", "", symbol.lib), make("span", "", plural(symbol.body.pins.length, "pin")));
+  facts.replaceChildren(make("span", "", symbol.lib), make("span", "", plural(countPins(symbol.body), "pin")));
   const datasheet = externalLink(symbol.datasheet, "Datasheet");
   if (datasheet) facts.append(datasheet);
+  const origin = readSource(symbol.origin ?? item.origin);
+  const credit = $("symbol-origin");
+  credit.hidden = !origin;
+  if (origin) {
+    credit.replaceChildren("From ", externalLink(origin.repository, origin.name) ?? origin.name);
+    if (origin.license.length) credit.append(", ", ...licenseNodes(origin.license));
+  }
   const units = unitsOf(symbol.body);
   unitBar.replaceChildren();
   if (units.length > 1) {
-    unitBar.append(...units.map((unit) => {
-      const button = make("button", "unit", `Unit ${unitName(unit)}`);
+    unitBar.append(make("span", "", "Unit"), ...units.map((unit) => {
+      const button = make("button", "unit", unitName(unit));
       button.type = "button";
+      button.setAttribute("aria-label", `Unit ${unitName(unit)}`);
       button.dataset.unit = unit;
       button.addEventListener("click", () => showUnit(symbol, unit, units));
       return button;
@@ -208,7 +233,7 @@ const openSymbol = async (item) => {
   stage.setAttribute("aria-busy", "true");
   try {
     const symbol = await getJson(`/v1/symbols/${encodeURIComponent(item.lib)}/${encodeURIComponent(item.name)}`, signal);
-    showSymbol(symbol);
+    showSymbol(symbol, item);
   } catch (error) {
     if (error.name === "AbortError") return;
     clearSymbol();
@@ -228,13 +253,6 @@ const request = $("search-request");
 const nextSearch = latest();
 let debounce;
 let lastQuery;
-
-// Each word is quoted, so FTS5 reads "USB-C" or "AND" as text and not as an operator, and the last
-// one is a prefix, so results appear while a part number is still being typed.
-const ftsQuery = (text) => {
-  const words = text.replaceAll('"', " ").split(/\s+/).filter((word) => /[\p{L}\p{N}]/u.test(word));
-  return words.length ? `${words.map((word) => `"${word}"`).join(" ")}*` : "";
-};
 
 const resultRow = (item) => {
   const button = make("button", "result");
@@ -258,8 +276,7 @@ const showSearchRequest = (path) => {
 
 const search = async (force) => {
   clearTimeout(debounce);
-  const text = input.value.trim();
-  const query = ftsQuery(text);
+  const query = input.value.trim();
   if (query === lastQuery && !force) return;
   lastQuery = query;
   const signal = nextSearch();
@@ -287,6 +304,7 @@ const search = async (force) => {
     results.removeAttribute("aria-busy");
     request.replaceChildren();
     status.textContent = "Search failed.";
+    lastQuery = undefined;
     clearSymbol();
     note(error.message, () => search(true));
     return;
@@ -300,13 +318,13 @@ const search = async (force) => {
     warning.hidden = false;
   }
   if (!answer.items.length) {
-    status.textContent = `No symbols match “${text}”.`;
+    status.textContent = `No symbols match “${query}”.`;
     clearSymbol();
-    note("Nothing to draw. Try a part number such as NE555, or fewer words.");
+    note("Nothing to draw. Try a part number such as NE555P, or fewer words.");
     return;
   }
   status.textContent = answer.items.length === RESULT_LIMIT ? `Best ${RESULT_LIMIT} matches` : plural(answer.items.length, "match", "matches");
-  const exact = answer.items.find((item) => item.name.toLowerCase() === text.toLowerCase());
+  const exact = answer.items.find((item) => item.name.toLowerCase() === query.toLowerCase());
   openSymbol(exact ?? answer.items[0]);
 };
 
@@ -327,7 +345,7 @@ $("bench").addEventListener("keydown", (event) => {
 
 $("examples").hidden = false;
 for (const button of document.querySelectorAll("[data-example]")) {
-  button.addEventListener("click", () => { input.value = button.textContent; search(); });
+  button.addEventListener("click", () => { input.value = button.textContent; search(true); });
 }
 
 search();
@@ -337,24 +355,29 @@ search();
 const sourceRow = (source) => {
   const row = make("li", "source");
   const title = make("h3");
-  title.append(externalLink(source.repository, source.id) ?? source.id);
-  row.append(title);
-  if (source.attribution) row.append(make("p", "", source.attribution));
+  title.append(externalLink(source.repository, source.name) ?? source.name);
+  const license = make("p", "source-license");
+  license.append(...(source.license.length ? licenseNodes(source.license) : ["The manifest does not state a licence."]));
   const facts = make("p", "source-facts");
-  if (source.license) facts.append(make("span", "", source.license));
-  if (Number.isFinite(source.symbol_count)) facts.append(make("span", "", plural(source.symbol_count, "symbol")));
-  if (source.commit) facts.append(make("span", "", `commit ${source.commit.slice(0, 8)}`));
-  row.append(facts);
+  if (source.count !== null) facts.append(make("span", "", plural(source.count, "symbol")));
+  if (source.commit) facts.append(make("span", "", `commit ${source.commit}`));
+  row.append(title, license);
+  if (source.attribution) row.append(make("p", "", source.attribution));
+  if (facts.hasChildNodes()) row.append(facts);
+  for (const older of source.older) {
+    const count = older.count === null ? "Some symbols" : plural(older.count, "more symbol");
+    const commit = older.commit ? ` (commit ${older.commit})` : "";
+    row.append(make("p", "", `${count} from an older version${commit} can still be fetched by exact library and name. Search does not list them.`));
+  }
   return row;
 };
 
 const counts = $("counts");
 try {
   const manifest = await getJson("/v1/manifest");
-  counts.textContent = `The catalog holds ${plural(manifest.symbol_count, "symbol")} in ${number.format(manifest.lib_count)} libraries.`;
-  if (Array.isArray(manifest.sources) && manifest.sources.length) {
-    $("sources-list").replaceChildren(...manifest.sources.map(sourceRow));
-  }
+  counts.textContent = `The catalog holds ${plural(manifest.symbol_count, "symbol")} in ${plural(manifest.lib_count, "library", "libraries")}.`;
+  const sources = readSources(manifest.sources);
+  if (sources.length) $("sources-list").replaceChildren(...sources.map(sourceRow));
 } catch {
   counts.textContent = "The catalog size could not be loaded.";
 }

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Tokito MCP: KiCad symbols for AI agents</title>
+<title>Tokito MCP: schematic symbols for AI agents</title>
 <meta name="description" content="A hosted MCP server that lets an AI agent search schematic symbols and read their real pins. Read-only, with no account or key.">
 <link rel="canonical" href="https://mcp.tokito.dev/">
 <meta name="color-scheme" content="dark light">
@@ -11,7 +11,7 @@
 <meta name="theme-color" content="#f3f5f8" media="(prefers-color-scheme: light)">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Tokito">
-<meta property="og:title" content="KiCad symbols your agent can look up">
+<meta property="og:title" content="Schematic symbols your agent can look up">
 <meta property="og:description" content="A hosted MCP server that lets an AI agent search schematic symbols and read their real pins.">
 <meta property="og:url" content="https://mcp.tokito.dev/">
 <meta property="og:image" content="https://mcp.tokito.dev/assets/og.png">
@@ -41,9 +41,9 @@
 
 <main id="main">
 <section class="hero wrap">
-  <h1>KiCad symbols your agent can look up</h1>
+  <h1>Schematic symbols your agent can look up</h1>
   <div class="hero-side">
-    <p class="lede">Tokito MCP is a hosted server that lets an AI agent search schematic symbols and read their real pins. It is read-only and needs no account or key.</p>
+    <p class="lede">Tokito MCP is a hosted server that lets an AI agent search an open catalog of parts and read their real pins. It is read-only and needs no account or key.</p>
     <div class="endpoint">
       <code id="endpoint">https://mcp.tokito.dev/mcp</code>
       <button class="button button-primary" type="button" data-copy="endpoint" hidden>Copy URL</button>
@@ -64,7 +64,7 @@
         <span>Try</span>
         <button type="button" data-example>NE555P</button>
         <button type="button" data-example>USB_C_Receptacle</button>
-        <button type="button" data-example>ESP32-WROOM-32</button>
+        <button type="button" data-example>RP2040</button>
         <button type="button" data-example>Conn_01x04</button>
       </p>
       <noscript><p class="noscript">Live search needs JavaScript. Without it, this form opens the server's JSON answer.</p></noscript>
@@ -82,16 +82,17 @@
           <h3 id="symbol-name"></h3>
           <p id="symbol-about"></p>
           <p class="facts" id="symbol-facts"></p>
+          <p id="symbol-origin" hidden></p>
         </div>
         <div class="stage-box">
           <div class="stage" id="stage" role="region" aria-label="Symbol drawing" tabindex="0">
             <svg id="drawing" role="img" xmlns="http://www.w3.org/2000/svg"></svg>
           </div>
           <div class="stage-note" id="stage-note" role="status" hidden></div>
-          <div class="stage-tools">
-            <div class="units" id="units" role="group" aria-label="Units of this symbol"></div>
-            <button class="unit" id="full-size" type="button" hidden>Show full size</button>
-          </div>
+        </div>
+        <div class="stage-tools">
+          <div class="units" id="units" role="group" aria-label="Units of this symbol"></div>
+          <button class="unit" id="full-size" type="button" hidden>Show full size</button>
         </div>
       </div>
 
@@ -120,7 +121,7 @@
       <div class="code"><pre><code id="claude-code">claude mcp add --transport http --scope user tokito https://mcp.tokito.dev/mcp</code></pre><button class="copy" type="button" data-copy="claude-code" aria-label="Copy the Claude Code command" hidden>Copy</button></div>
     </div>
     <div class="client">
-      <div><h3>Claude Desktop</h3><p>Open Settings, then Connectors. Choose Add, then Add custom connector, and paste the URL. If it asks for a sign-in method, choose No sign-in.</p></div>
+      <div><h3>Claude Desktop</h3><p>Open Customize, then Connectors. Select Add, then Add custom connector, and paste the URL. If you have to choose a sign-in method, choose No sign-in.</p><p>On a Team or Enterprise plan, an owner adds it first under Organization settings, then Connectors. After that, you connect to it from your own connectors.</p></div>
       <div class="code"><pre><code id="claude-desktop">https://mcp.tokito.dev/mcp</code></pre><button class="copy" type="button" data-copy="claude-desktop" aria-label="Copy the URL for Claude Desktop" hidden>Copy</button></div>
     </div>
     <div class="client">
@@ -197,7 +198,7 @@ url = "https://mcp.tokito.dev/mcp"</code></pre><button class="copy" type="button
 <section class="wrap split" id="rest" aria-labelledby="rest-title">
   <div class="section-head">
     <h2 id="rest-title">Or use plain HTTP</h2>
-    <p>The same catalog answers <code>GET</code> requests with JSON. The search on this page uses these routes.</p>
+    <p>The same catalog answers <code>GET</code> requests with JSON. The search on this page uses some of these routes.</p>
   </div>
   <div class="examples-list">
     <div><h3>Search by part number or keyword</h3>
@@ -215,19 +216,20 @@ url = "https://mcp.tokito.dev/mcp"</code></pre><button class="copy" type="button
 <section class="wrap split" id="sources" aria-labelledby="sources-title">
   <div class="section-head">
     <h2 id="sources-title">Where the parts come from</h2>
-    <p>Tokito runs this service. The KiCad project does not run, sponsor or endorse it.</p>
+    <p>Tokito runs this service. The projects and companies named here do not run, sponsor or endorse it.</p>
   </div>
   <div class="sources-body">
     <ul class="sources" id="sources-list">
       <li class="source">
         <h3><a href="https://gitlab.com/kicad/libraries/kicad-symbols">KiCad Symbol Libraries</a></h3>
+        <p class="source-license"><a href="https://creativecommons.org/licenses/by-sa/4.0/">CC-BY-SA-4.0</a> with <a href="https://www.kicad.org/libraries/license/">the KiCad Libraries Exception</a></p>
         <p>Copyright The KiCad Developers and the KiCad library contributors.</p>
-        <p class="source-facts"><span>CC-BY-SA-4.0</span></p>
       </li>
     </ul>
-    <p>Tokito converts the KiCad symbols to its own format, so what you get here is a modified copy. It stays under <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC-BY-SA-4.0</a>. If you republish the symbols, credit KiCad and keep that licence.</p>
-    <p>The <a href="https://www.kicad.org/libraries/license/">KiCad Libraries Exception</a> covers the designs you make with them. Those stay yours, with no credit needed.</p>
-    <p>Results marked “Generated by Tokito” are not from KiCad. Tokito makes them from datasheets. Check every symbol against the datasheet before you build a board.</p>
+    <p>Each source has its own licence, named on its card. Tokito converts the symbols to its own format, so what you get here is a modified copy. It stays under the licence of its source. If you republish symbols, credit that source and follow its licence.</p>
+    <p>Where a card names the KiCad Libraries Exception, the designs you make with those symbols are yours, with no credit needed. The exception does not apply to the other sources.</p>
+    <p>Results marked “Generated by Tokito” do not come from any of these sources. Tokito makes them from datasheets. Check every symbol against the datasheet before you build a board.</p>
+    <p>The <a href="https://github.com/TokitoAI/tokito-mcp/blob/main/NOTICE.md">notice in the repository</a> has the full terms.</p>
   </div>
 </section>
 </main>
