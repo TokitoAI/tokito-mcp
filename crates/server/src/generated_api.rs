@@ -178,6 +178,7 @@ impl GeneratedApi {
                     pin_count: item.pin_count,
                     score: 0.0,
                     source: Source::Generated,
+                    preferred: false,
                 })
                 .collect())
         })
