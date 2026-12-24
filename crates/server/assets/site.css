@@ -147,6 +147,7 @@ h1 { max-width: 18ch; font-size: clamp(42px, 5.4vw, 76px); line-height: 1; lette
 .symbol-head .facts { color: var(--fg); }
 .stage-box { position: relative; flex: 1; min-height: 0; background: var(--stage); }
 .stage { position: absolute; inset: 0; overflow: auto; transition: opacity .15s .15s; }
+.stage.is-fitted { overflow: hidden; }
 .stage[aria-busy="true"] { opacity: .45; }
 .stage:focus-visible { outline-offset: -3px; }
 .stage svg { display: block; }

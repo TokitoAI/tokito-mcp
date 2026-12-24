@@ -315,9 +315,13 @@ export const drawSymbol = (svg, body, unit) => {
     width = Math.max(width, clientWidth / scale);
     height = Math.max(height, clientHeight / scale);
     const view = { x: box.x + box.width / 2 - width / 2, y: box.y + box.height / 2 - height / 2, width, height };
+    const scrolls = scale !== fitted;
     svg.setAttribute("viewBox", `${view.x} ${view.y} ${width} ${height}`);
-    svg.setAttribute("width", Math.floor(width * scale));
-    svg.setAttribute("height", Math.floor(height * scale));
+    // Fitted, the browser sizes the view to the frame: pixel sizes from the rounded clientWidth and
+    // clientHeight can overflow it by a fraction and bring in scrollbars.
+    svg.setAttribute("width", scrolls ? Math.floor(width * scale) : "100%");
+    svg.setAttribute("height", scrolls ? Math.floor(height * scale) : "100%");
+    frame.classList.toggle("is-fitted", !scrolls);
     for (const [key, value] of Object.entries(view)) backdrop.setAttribute(key, value);
     return tooSmall;
   };
