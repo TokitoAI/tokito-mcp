@@ -345,18 +345,15 @@ async fn list_libraries_tool_returns_both() {
 
 #[tokio::test]
 async fn get_symbol_tool_reports_the_origin() {
-    let state = common::fixture_app_state();
-    state
-        .conn
-        .lock()
-        .unwrap()
-        .execute_batch(
+    let state = common::fixture_app_state_with(|conn| {
+        conn.execute_batch(
             "INSERT INTO source(id, name, repository, revision, license, attribution)
              VALUES (1, 'upstream', 'https://example.invalid/r', printf('%040d', 1),
                      'CC-BY-4.0', 'Someone');
              UPDATE lib SET source_id = 1 WHERE name = 'Device';",
         )
         .unwrap();
+    });
     let app = build_app(state);
     let sid = open_session_on(&app).await;
     let args = json!({"lib": "Device", "name": "R"});
