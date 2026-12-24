@@ -328,8 +328,21 @@ const search = async (force) => {
   openSymbol(exact ?? answer.items[0]);
 };
 
+const clear = $("clear");
+const showClear = () => { clear.hidden = !input.value; };
+clear.addEventListener("click", () => {
+  input.value = "";
+  showClear();
+  input.focus();
+  search(true);
+});
+
 form.addEventListener("submit", (event) => { event.preventDefault(); search(true); });
-input.addEventListener("input", () => { clearTimeout(debounce); debounce = setTimeout(search, DEBOUNCE_MS); });
+input.addEventListener("input", () => {
+  showClear();
+  clearTimeout(debounce);
+  debounce = setTimeout(search, DEBOUNCE_MS);
+});
 
 // Arrow keys move between the search box and the results. Tab still works as usual.
 $("bench").addEventListener("keydown", (event) => {
@@ -345,9 +358,10 @@ $("bench").addEventListener("keydown", (event) => {
 
 $("examples").hidden = false;
 for (const button of document.querySelectorAll("[data-example]")) {
-  button.addEventListener("click", () => { input.value = button.textContent; search(true); });
+  button.addEventListener("click", () => { input.value = button.textContent; showClear(); search(true); });
 }
 
+showClear();
 search();
 
 /* Counts and sources */

@@ -57,7 +57,10 @@
     <form class="search" id="search" role="search" action="/v1/search" method="get">
       <label for="q">Search the live catalog</label>
       <div class="search-row">
-        <input id="q" name="q" type="search" value="LM358" maxlength="80" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+        <div class="field">
+          <input id="q" name="q" type="search" value="LM358" maxlength="80" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+          <button class="clear" id="clear" type="button" aria-label="Clear the search" hidden><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+        </div>
         <button class="button" type="submit">Search</button>
       </div>
       <p class="examples" id="examples" hidden>
