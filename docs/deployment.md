@@ -119,7 +119,7 @@ From a machine outside the VPS/network, verify DNS, edge TLS, REST health, MCP
 initialization, the advertised server version, and the tool catalog:
 
 ```bash
-TOKITO_MCP_EXPECTED_VERSION=0.2.4 \
+TOKITO_MCP_EXPECTED_VERSION=0.3.0 \
   bash scripts/protocol-smoke.sh https://mcp.tokito.dev/mcp
 ```
 
