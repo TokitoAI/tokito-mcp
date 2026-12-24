@@ -280,6 +280,12 @@ pub struct SymbolRef {
     /// v1 responses; on the wire the field is always emitted.
     #[serde(default)]
     pub source: Source,
+    /// No packed symbol with the same name, ignoring ASCII case, comes from a
+    /// source earlier in the catalog's priority order. Clients choosing among
+    /// rows that share a name take a preferred one. Always false for
+    /// generated rows.
+    #[serde(default)]
+    pub preferred: bool,
 }
 
 /// Provenance of a search-result row.

@@ -119,9 +119,10 @@ fn plain_search(
             NO_LIMIT,
             |_, n| name.keys.contains(&name_key(n)),
         )?;
-        // `+3.3V` and `-3.3V` share a key: the one spelled as typed goes first.
+        // `+3.3V` and `-3.3V` share a key: the one spelled as typed goes first,
+        // and of the symbols spelled alike, a preferred one.
         let typed = query.trim().to_lowercase();
-        tier.sort_by_cached_key(|row| row.name.to_lowercase() != typed);
+        tier.sort_by_cached_key(|row| (row.name.to_lowercase() != typed, !row.preferred));
         rows.extend(tier.into_iter().filter(|row| seen.insert(row_key(row))));
     }
     let one_word = !query.trim().contains(char::is_whitespace);
@@ -1041,7 +1042,49 @@ fn row_to_ref(r: &Row<'_>) -> rusqlite::Result<SymbolRef> {
         pin_count: r.get::<_, i64>(5)? as u16,
         score: r.get::<_, f64>(6)? as f32,
         source: Source::Official,
+        preferred: true,
     })
+}
+
+/// Sets [`SymbolRef::preferred`]: false when a library from an earlier source
+/// (`source.id` is priority order) has a symbol of the same name, ignoring
+/// ASCII case. An artifact without sources has no order, so every row stays
+/// preferred.
+fn mark_preferred(conn: &Connection, rows: &mut [SymbolRef]) -> rusqlite::Result<()> {
+    if rows.is_empty() || !crate::db::has_sources(conn)? {
+        return Ok(());
+    }
+    const OUTRANKED: &str = "lower(s.name) = lower(:name) \
+         AND l.source_id < (SELECT source_id FROM lib WHERE name = :lib))";
+    for row in rows.iter_mut() {
+        let terms = tokenize(&row.name)?;
+        let outranked: bool = if terms.is_empty() || terms.len() > MAX_NAME_TERMS {
+            // The index can't find such a name, so look at every symbol.
+            conn.prepare_cached(&format!(
+                "SELECT EXISTS(SELECT 1 FROM symbol s JOIN lib l ON l.id = s.lib_id \
+                 WHERE {OUTRANKED}"
+            ))?
+            .query_row(
+                rusqlite::named_params! { ":name": row.name, ":lib": row.lib },
+                |r| r.get(0),
+            )?
+        } else {
+            conn.prepare_cached(&format!(
+                "SELECT EXISTS(SELECT 1 FROM symbol_fts JOIN symbol s ON s.id = symbol_fts.rowid \
+                 JOIN lib l ON l.id = s.lib_id WHERE symbol_fts MATCH :phrase AND {OUTRANKED}"
+            ))?
+            .query_row(
+                rusqlite::named_params! {
+                    ":phrase": format!("name : {}", quote(&terms.join(" "))),
+                    ":name": row.name,
+                    ":lib": row.lib,
+                },
+                |r| r.get(0),
+            )?
+        };
+        row.preferred = !outranked;
+    }
+    Ok(())
 }
 
 /// Structured conditions that narrow any search.
@@ -1134,6 +1177,7 @@ fn select(
             refs.push(row_to_ref(row)?);
         }
     }
+    mark_preferred(conn, &mut refs)?;
     Ok(refs)
 }
 

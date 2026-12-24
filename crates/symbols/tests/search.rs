@@ -892,3 +892,70 @@ fn list_libraries_returns_expected_counts() {
     let dev = libs.iter().find(|l| l.name == "Device").unwrap();
     assert_eq!(dev.symbol_count, 1);
 }
+
+/// Copies `Device:R` into `Device_Alt` and gives `Device` the source at
+/// `device_priority` and `Device_Alt` the other one.
+fn shared_name_db(device_priority: i64) -> rusqlite::Connection {
+    let conn = common::fixture_db();
+    conn.execute_batch(&format!(
+        "INSERT INTO source(id, name, repository, revision, license, attribution)
+         VALUES (1, 'first', 'r', printf('%040d', 1), 'CC-BY-4.0', 'A'),
+                (2, 'second', 'r', printf('%040d', 2), 'CC-BY-4.0', 'B');
+         UPDATE lib SET source_id = {device_priority} WHERE name = 'Device';
+         INSERT INTO lib(name, source_id) VALUES ('Device_Alt', {alt});
+         INSERT INTO symbol(lib_id, name, ref_des, description, keywords, fp_filters, datasheet,
+                            footprint, pin_count, flags, body, body_format)
+         SELECT (SELECT id FROM lib WHERE name = 'Device_Alt'), 'r', ref_des, description,
+                keywords, fp_filters, datasheet, footprint, pin_count, flags, body, body_format
+           FROM symbol WHERE name = 'R';",
+        alt = 3 - device_priority,
+    ))
+    .unwrap();
+    conn
+}
+
+fn ids_and_preference(conn: &rusqlite::Connection, query: &str) -> Vec<(String, bool)> {
+    search::search(
+        conn,
+        search::SearchOpts {
+            query,
+            limit: 10,
+            lib_filter: None,
+        },
+    )
+    .unwrap()
+    .into_iter()
+    .filter(|r| r.name.eq_ignore_ascii_case("R"))
+    .map(|r| (format!("{}:{}", r.lib, r.name), r.preferred))
+    .collect()
+}
+
+#[test]
+fn a_shared_name_prefers_the_earlier_source() {
+    let conn = shared_name_db(1);
+    assert_eq!(
+        ids_and_preference(&conn, "R"),
+        [("Device:R".into(), true), ("Device_Alt:r".into(), false)]
+    );
+    let conn = shared_name_db(2);
+    assert_eq!(
+        ids_and_preference(&conn, "R"),
+        [("Device_Alt:r".into(), true), ("Device:R".into(), false)]
+    );
+}
+
+#[test]
+fn without_sources_every_row_is_preferred() {
+    let conn = common::fixture_db();
+    let hits = search::search(
+        &conn,
+        search::SearchOpts {
+            query: "opamp",
+            limit: 10,
+            lib_filter: None,
+        },
+    )
+    .unwrap();
+    assert!(!hits.is_empty());
+    assert!(hits.iter().all(|r| r.preferred));
+}

@@ -282,6 +282,7 @@ mod tests {
             keywords: String::new(),
             pin_count: 8,
             score: 0.0,
+            preferred: source == Source::Official,
             source,
         }
     }
